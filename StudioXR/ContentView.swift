@@ -16,7 +16,7 @@ enum BackgroundPreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - XR 설정 모델 (301st ㄷ자 실측 + 4:3 최대화각 + 클린피드 녹화)
+// MARK: - XR 설정 모델 (301st ㄷ자 실측 + 16:9 정사이즈 + 클린피드 녹화)
 class StudioXRSettings: ObservableObject {
     // 기본값 상수
     static let defaultPanelWidth: Float = 0.50
@@ -49,8 +49,7 @@ class StudioXRSettings: ObservableObject {
     @Published var brightness: Float = defaultBrightness
     @Published var warmth: Float = defaultWarmth
 
-    // 카메라, 화각, 가이드 및 클린 피드
-    @Published var useMaxFov4x3: Bool = true
+    // 카메라, 가이드 및 클린 피드
     @Published var zoomScale: CGFloat = defaultZoomScale
     @Published var showGuideLine: Bool = true
     @Published var showControls: Bool = true
@@ -118,47 +117,38 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            // 배경 검은색 (4:3 최대 화각 시 좌우 여백)
+            // 배경 검은색 (16:9 정사이즈 시 좌우 얇은 여백)
             Color.black.ignoresSafeArea()
 
-            // 1. ARKit + SceneKit 뷰 (4:3 최대 화각 vs 풀스크린)
-            Group {
-                if settings.useMaxFov4x3 {
-                    ARStudioViewContainer(settings: settings)
-                        .aspectRatio(4.0 / 3.0, contentMode: .fit)
-                        .scaleEffect(settings.zoomScale)
-                        .clipped()
-                } else {
-                    ARStudioViewContainer(settings: settings)
-                        .scaleEffect(settings.zoomScale)
-                        .clipped()
-                        .ignoresSafeArea()
+            // 1. ARKit + SceneKit 뷰 (16:9 정사이즈 고정)
+            ARStudioViewContainer(settings: settings)
+                .aspectRatio(16.0 / 9.0, contentMode: .fit)
+                .scaleEffect(settings.zoomScale)
+                .clipped()
+                .onTapGesture(count: 2) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        settings.showControls.toggle()
+                    }
                 }
-            }
-            .onTapGesture(count: 2) {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    settings.showControls.toggle()
-                }
-            }
 
-            // 2. 클린 피드 상태: 오른쪽 검은 여백에 녹화(REC) 버튼 배치
+            // 2. 클린 피드 상태: 오른쪽 얇은 검은 여백에 소형 REC 버튼 배치
             if !settings.showControls {
                 HStack {
                     Spacer()
-                    VStack(spacing: 10) {
+                    VStack(spacing: 8) {
                         if settings.isRecording {
-                            HStack(spacing: 4) {
+                            HStack(spacing: 3) {
                                 Circle()
                                     .fill(Color.red)
-                                    .frame(width: 8, height: 8)
+                                    .frame(width: 6, height: 6)
                                 Text(formatTime(settings.recordingSeconds))
-                                    .font(.caption.monospacedDigit().bold())
+                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
                                     .foregroundColor(.white)
                             }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 3)
                             .background(Color.black.opacity(0.65))
-                            .cornerRadius(6)
+                            .cornerRadius(5)
                         }
 
                         Button {
@@ -166,36 +156,36 @@ struct ContentView: View {
                         } label: {
                             ZStack {
                                 Circle()
-                                    .stroke(Color.white, lineWidth: 3)
-                                    .frame(width: 58, height: 58)
+                                    .stroke(Color.white, lineWidth: 2.5)
+                                    .frame(width: 42, height: 42)
                                 if settings.isRecording {
-                                    RoundedRectangle(cornerRadius: 6)
+                                    RoundedRectangle(cornerRadius: 4)
                                         .fill(Color.red)
-                                        .frame(width: 24, height: 24)
+                                        .frame(width: 17, height: 17)
                                 } else {
                                     Circle()
                                         .fill(Color.red)
-                                        .frame(width: 46, height: 46)
+                                        .frame(width: 32, height: 32)
                                 }
                             }
                         }
 
                         Text(settings.isRecording ? "중지" : "REC")
-                            .font(.caption2.bold())
+                            .font(.system(size: 10, weight: .bold))
                             .foregroundColor(.white.opacity(0.85))
 
                         if !settings.recordingToast.isEmpty {
                             Text(settings.recordingToast)
-                                .font(.system(size: 10, weight: .bold))
+                                .font(.system(size: 9, weight: .bold))
                                 .foregroundColor(.green)
                                 .multilineTextAlignment(.center)
-                                .frame(width: 74)
-                                .padding(5)
+                                .frame(width: 52)
+                                .padding(4)
                                 .background(Color.black.opacity(0.75))
-                                .cornerRadius(6)
+                                .cornerRadius(5)
                         }
                     }
-                    .padding(.trailing, 14)
+                    .padding(.trailing, 6)
                 }
             }
 
@@ -320,13 +310,9 @@ struct ContentView: View {
                                         .font(.caption)
                                         .tint(.green)
                                 } else {
-                                    Toggle("4:3 최대 화각 (상하 확장)", isOn: $settings.useMaxFov4x3)
-                                        .font(.caption.bold())
-                                        .tint(.cyan)
-
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
-                                            Text("디지털 줌")
+                                            Text("디지털 줌 (16:9 정사이즈)")
                                                 .font(.caption)
                                             Spacer()
                                             Text(String(format: "%.2fx", settings.zoomScale))
@@ -359,7 +345,7 @@ struct ContentView: View {
                                             .cornerRadius(8)
                                     }
 
-                                    Text("• 클린 피드 상태에서 오른쪽 검은 여백의 빨간 REC 버튼으로 깨끗한 XR 영상만 사진첩에 녹화할 수 있습니다.")
+                                    Text("• 방송 송출과 동일한 16:9 원본 화각으로 상하 크롭 없이 출력됩니다.\n• 클린 피드 상태에서 오른쪽 여백의 REC 버튼으로 순수 16:9 영상만 사진첩에 저장할 수 있습니다.")
                                         .font(.caption2)
                                         .foregroundColor(.white.opacity(0.75))
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -425,7 +411,7 @@ struct SliderRow: View {
     }
 }
 
-// MARK: - ARSCNView 전용 클린 피드 동영상 녹화기 (사진첩 자동 저장)
+// MARK: - ARSCNView 전용 클린 피드 동영상 녹화기 (순수 16:9 MP4 → 사진첩)
 class ARVideoRecorder {
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
@@ -568,7 +554,7 @@ class ARVideoRecorder {
                     }) { success, _ in
                         try? FileManager.default.removeItem(at: url)
                         DispatchQueue.main.async {
-                            completion(success, success ? "사진첩 저장 완료!" : "저장 실패")
+                            completion(success, success ? "저장 완료!" : "저장 실패")
                         }
                     }
                 }
@@ -577,7 +563,7 @@ class ARVideoRecorder {
     }
 }
 
-// MARK: - ARSCNView 래퍼
+// MARK: - ARSCNView 래퍼 (16:9 정사이즈 고정)
 struct ARStudioViewContainer: UIViewRepresentable {
     @ObservedObject var settings: StudioXRSettings
 
@@ -597,11 +583,12 @@ struct ARStudioViewContainer: UIViewRepresentable {
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity
 
-        if let fullSensor4x3 = ARWorldTrackingConfiguration.supportedVideoFormats
-            .filter({ abs(($0.imageResolution.width / $0.imageResolution.height) - (4.0 / 3.0)) < 0.05 })
+        // 고해상도 16:9 방송 비율 포맷 우선 선택
+        if let wide16x9 = ARWorldTrackingConfiguration.supportedVideoFormats
+            .filter({ abs(($0.imageResolution.width / $0.imageResolution.height) - (16.0 / 9.0)) < 0.05 })
             .sorted(by: { $0.imageResolution.width > $1.imageResolution.width })
             .first {
-            config.videoFormat = fullSensor4x3
+            config.videoFormat = wide16x9
         }
         arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
 
