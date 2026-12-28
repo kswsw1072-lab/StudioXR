@@ -2,6 +2,8 @@ import SwiftUI
 import ARKit
 import SceneKit
 import PhotosUI
+import AVFoundation
+import Photos
 
 // MARK: - 내장 배경 프리셋
 enum BackgroundPreset: String, CaseIterable, Identifiable {
@@ -14,7 +16,7 @@ enum BackgroundPreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - XR 설정 모델 (301st ㄷ자 실측 + 우측 4.5m 꺾임 + 좌측 3m 연장)
+// MARK: - XR 설정 모델 (301st ㄷ자 실측 + 4:3 최대화각 + 클린피드 녹화)
 class StudioXRSettings: ObservableObject {
     // 기본값 상수
     static let defaultPanelWidth: Float = 0.50
@@ -47,10 +49,17 @@ class StudioXRSettings: ObservableObject {
     @Published var brightness: Float = defaultBrightness
     @Published var warmth: Float = defaultWarmth
 
-    // 카메라, 가이드 및 클린 피드
+    // 카메라, 화각, 가이드 및 클린 피드
+    @Published var useMaxFov4x3: Bool = true
     @Published var zoomScale: CGFloat = defaultZoomScale
     @Published var showGuideLine: Bool = true
     @Published var showControls: Bool = true
+
+    // 녹화 상태
+    @Published var isRecording: Bool = false
+    @Published var recordingSeconds: Int = 0
+    @Published var recordToggleTrigger: Int = 0
+    @Published var recordingToast: String = ""
 
     // 배경 프리셋 및 커스텀 이미지
     @Published var backgroundPreset: BackgroundPreset = .custom
@@ -103,20 +112,94 @@ struct ContentView: View {
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     @State private var activeTab: Int = 0
 
+    private func formatTime(_ sec: Int) -> String {
+        String(format: "%02d:%02d", sec / 60, sec % 60)
+    }
+
     var body: some View {
         ZStack {
-            // 1. ARKit + SceneKit 뷰 (16:9 풀스크린 + 줌)
-            ARStudioViewContainer(settings: settings)
-                .scaleEffect(settings.zoomScale)
-                .clipped()
-                .ignoresSafeArea()
-                .onTapGesture(count: 2) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        settings.showControls.toggle()
-                    }
-                }
+            // 배경 검은색 (4:3 최대 화각 시 좌우 여백)
+            Color.black.ignoresSafeArea()
 
-            // 2. 컨트롤 오버레이 (클린 피드 시 완전 숨김)
+            // 1. ARKit + SceneKit 뷰 (4:3 최대 화각 vs 풀스크린)
+            Group {
+                if settings.useMaxFov4x3 {
+                    ARStudioViewContainer(settings: settings)
+                        .aspectRatio(4.0 / 3.0, contentMode: .fit)
+                        .scaleEffect(settings.zoomScale)
+                        .clipped()
+                } else {
+                    ARStudioViewContainer(settings: settings)
+                        .scaleEffect(settings.zoomScale)
+                        .clipped()
+                        .ignoresSafeArea()
+                }
+            }
+            .onTapGesture(count: 2) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    settings.showControls.toggle()
+                }
+            }
+
+            // 2. 클린 피드 상태: 오른쪽 검은 여백에 녹화(REC) 버튼 배치
+            if !settings.showControls {
+                HStack {
+                    Spacer()
+                    VStack(spacing: 10) {
+                        if settings.isRecording {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(Color.red)
+                                    .frame(width: 8, height: 8)
+                                Text(formatTime(settings.recordingSeconds))
+                                    .font(.caption.monospacedDigit().bold())
+                                    .foregroundColor(.white)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.65))
+                            .cornerRadius(6)
+                        }
+
+                        Button {
+                            settings.recordToggleTrigger += 1
+                        } label: {
+                            ZStack {
+                                Circle()
+                                    .stroke(Color.white, lineWidth: 3)
+                                    .frame(width: 58, height: 58)
+                                if settings.isRecording {
+                                    RoundedRectangle(cornerRadius: 6)
+                                        .fill(Color.red)
+                                        .frame(width: 24, height: 24)
+                                } else {
+                                    Circle()
+                                        .fill(Color.red)
+                                        .frame(width: 46, height: 46)
+                                }
+                            }
+                        }
+
+                        Text(settings.isRecording ? "중지" : "REC")
+                            .font(.caption2.bold())
+                            .foregroundColor(.white.opacity(0.85))
+
+                        if !settings.recordingToast.isEmpty {
+                            Text(settings.recordingToast)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundColor(.green)
+                                .multilineTextAlignment(.center)
+                                .frame(width: 74)
+                                .padding(5)
+                                .background(Color.black.opacity(0.75))
+                                .cornerRadius(6)
+                        }
+                    }
+                    .padding(.trailing, 14)
+                }
+            }
+
+            // 3. 컨트롤 오버레이 (클린 피드 시 완전 숨김)
             if settings.showControls {
                 HStack {
                     // 왼쪽 상단: 빠른 액션 & 배경 프리셋
@@ -237,9 +320,13 @@ struct ContentView: View {
                                         .font(.caption)
                                         .tint(.green)
                                 } else {
+                                    Toggle("4:3 최대 화각 (상하 확장)", isOn: $settings.useMaxFov4x3)
+                                        .font(.caption.bold())
+                                        .tint(.cyan)
+
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
-                                            Text("디지털 줌 (16:9 최대 화각)")
+                                            Text("디지털 줌")
                                                 .font(.caption)
                                             Spacer()
                                             Text(String(format: "%.2fx", settings.zoomScale))
@@ -272,7 +359,7 @@ struct ContentView: View {
                                             .cornerRadius(8)
                                     }
 
-                                    Text("• 좌측 3.0m 여유 연장 및 우측 끝 4.5m 꺾임 구간이 포함되어 있습니다.\n• 클린 피드 모드에서는 초록색 가이드선이 자동으로 숨겨집니다.")
+                                    Text("• 클린 피드 상태에서 오른쪽 검은 여백의 빨간 REC 버튼으로 깨끗한 XR 영상만 사진첩에 녹화할 수 있습니다.")
                                         .font(.caption2)
                                         .foregroundColor(.white.opacity(0.75))
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -338,6 +425,158 @@ struct SliderRow: View {
     }
 }
 
+// MARK: - ARSCNView 전용 클린 피드 동영상 녹화기 (사진첩 자동 저장)
+class ARVideoRecorder {
+    private var assetWriter: AVAssetWriter?
+    private var videoInput: AVAssetWriterInput?
+    private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
+    private var displayLink: CADisplayLink?
+    private weak var targetView: ARSCNView?
+
+    private let recordingQueue = DispatchQueue(label: "studioxr.video.recorder")
+    private var isWritingFrame = false
+    private var startTime: CFTimeInterval = 0
+    private var outputURL: URL?
+    private var videoWidth: Int = 0
+    private var videoHeight: Int = 0
+
+    func start(view: ARSCNView) -> Bool {
+        let scale = min(UIScreen.main.scale, 2.0)
+        let w = Int(view.bounds.width * scale) & ~1
+        let h = Int(view.bounds.height * scale) & ~1
+        guard w > 0, h > 0 else { return false }
+
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StudioXR_\(Int(Date().timeIntervalSince1970)).mp4")
+        try? FileManager.default.removeItem(at: url)
+
+        guard let writer = try? AVAssetWriter(outputURL: url, fileType: .mp4) else { return false }
+
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: w,
+            AVVideoHeightKey: h,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: 10_000_000,
+                AVVideoProfileLevelKey: AVVideoProfileLevelH264HighAutoLevel
+            ]
+        ]
+
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        input.expectsMediaDataInRealTime = true
+
+        let bufferAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: w,
+            kCVPixelBufferHeightKey as String: h
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: bufferAttrs
+        )
+
+        guard writer.canAdd(input) else { return false }
+        writer.add(input)
+        writer.startWriting()
+        writer.startSession(atSourceTime: .zero)
+
+        self.assetWriter = writer
+        self.videoInput = input
+        self.pixelBufferAdaptor = adaptor
+        self.outputURL = url
+        self.videoWidth = w
+        self.videoHeight = h
+        self.targetView = view
+        self.startTime = CACurrentMediaTime()
+        self.isWritingFrame = false
+
+        let link = CADisplayLink(target: self, selector: #selector(captureFrame))
+        link.preferredFramesPerSecond = 30
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
+        return true
+    }
+
+    @objc private func captureFrame() {
+        guard !isWritingFrame,
+              let view = targetView,
+              let input = videoInput,
+              input.isReadyForMoreMediaData else { return }
+
+        isWritingFrame = true
+        let elapsed = CACurrentMediaTime() - startTime
+        let pts = CMTime(seconds: elapsed, preferredTimescale: 600)
+        let image = view.snapshot()
+
+        recordingQueue.async { [weak self] in
+            defer { self?.isWritingFrame = false }
+            guard let self = self,
+                  let cgImage = image.cgImage,
+                  let adaptor = self.pixelBufferAdaptor,
+                  let pool = adaptor.pixelBufferPool,
+                  let input = self.videoInput,
+                  input.isReadyForMoreMediaData else { return }
+
+            var pixelBuffer: CVPixelBuffer?
+            guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &pixelBuffer) == kCVReturnSuccess,
+                  let pb = pixelBuffer else { return }
+
+            CVPixelBufferLockBaseAddress(pb, [])
+            if let ctx = CGContext(
+                data: CVPixelBufferGetBaseAddress(pb),
+                width: self.videoWidth,
+                height: self.videoHeight,
+                bitsPerComponent: 8,
+                bytesPerRow: CVPixelBufferGetBytesPerRow(pb),
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            ) {
+                ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: self.videoWidth, height: self.videoHeight))
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+
+            adaptor.append(pb, withPresentationTime: pts)
+        }
+    }
+
+    func stop(completion: @escaping (Bool, String) -> Void) {
+        displayLink?.invalidate()
+        displayLink = nil
+
+        recordingQueue.async { [weak self] in
+            guard let self = self,
+                  let writer = self.assetWriter,
+                  let input = self.videoInput,
+                  let url = self.outputURL else {
+                DispatchQueue.main.async { completion(false, "녹화 오류") }
+                return
+            }
+
+            input.markAsFinished()
+            writer.finishWriting {
+                self.assetWriter = nil
+                self.videoInput = nil
+                self.pixelBufferAdaptor = nil
+
+                PHPhotoLibrary.requestAuthorization(for: .addOnly) { status in
+                    guard status == .authorized || status == .limited else {
+                        DispatchQueue.main.async { completion(false, "사진 권한 필요") }
+                        return
+                    }
+                    PHPhotoLibrary.shared().performChanges({
+                        PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
+                    }) { success, _ in
+                        try? FileManager.default.removeItem(at: url)
+                        DispatchQueue.main.async {
+                            completion(success, success ? "사진첩 저장 완료!" : "저장 실패")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - ARSCNView 래퍼
 struct ARStudioViewContainer: UIViewRepresentable {
     @ObservedObject var settings: StudioXRSettings
@@ -350,18 +589,19 @@ struct ARStudioViewContainer: UIViewRepresentable {
         let arView = ARSCNView(frame: .zero)
         arView.automaticallyUpdatesLighting = false
         arView.autoenablesDefaultLighting = false
-        arView.contentMode = .scaleAspectFill
+        arView.contentMode = .scaleAspectFit
 
         let scene = SCNScene()
         arView.scene = scene
 
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity
-        if let wide16x9 = ARWorldTrackingConfiguration.supportedVideoFormats
-            .filter({ abs(($0.imageResolution.width / $0.imageResolution.height) - (16.0 / 9.0)) < 0.05 })
+
+        if let fullSensor4x3 = ARWorldTrackingConfiguration.supportedVideoFormats
+            .filter({ abs(($0.imageResolution.width / $0.imageResolution.height) - (4.0 / 3.0)) < 0.05 })
             .sorted(by: { $0.imageResolution.width > $1.imageResolution.width })
             .first {
-            config.videoFormat = wide16x9
+            config.videoFormat = fullSensor4x3
         }
         arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
 
@@ -381,8 +621,12 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private let guideNode = SCNNode()
         private let wallMaterial = SCNMaterial()
 
+        private let recorder = ARVideoRecorder()
+        private var recordTimer: Timer?
+
         private var lastSnapTrigger: Int = 0
         private var lastResetAnchorTrigger: Int = 0
+        private var lastRecordToggleTrigger: Int = 0
         private var lastPreset: BackgroundPreset? = nil
         private var lastImageId: ObjectIdentifier? = nil
         private var lastGeomKey: String = ""
@@ -441,6 +685,11 @@ struct ARStudioViewContainer: UIViewRepresentable {
                 resetAnchor(in: arView)
             }
 
+            if s.recordToggleTrigger != lastRecordToggleTrigger {
+                lastRecordToggleTrigger = s.recordToggleTrigger
+                toggleRecording(in: arView)
+            }
+
             applyTextureIfNeeded(settings: s)
 
             wallNode.position = SCNVector3(0, s.posY, s.depthOffset)
@@ -451,6 +700,37 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             rebuildGeometryIfNeeded(settings: s)
             updateMaterialUniforms(settings: s)
+        }
+
+        private func toggleRecording(in arView: ARSCNView) {
+            if !settings.isRecording {
+                if recorder.start(view: arView) {
+                    DispatchQueue.main.async {
+                        self.settings.isRecording = true
+                        self.settings.recordingSeconds = 0
+                        self.settings.recordingToast = ""
+                        self.recordTimer?.invalidate()
+                        self.recordTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+                            self.settings.recordingSeconds += 1
+                        }
+                    }
+                }
+            } else {
+                recordTimer?.invalidate()
+                recordTimer = nil
+                DispatchQueue.main.async {
+                    self.settings.isRecording = false
+                    self.settings.recordingToast = "저장 중..."
+                }
+                recorder.stop { _, message in
+                    self.settings.recordingToast = message
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+                        if !self.settings.isRecording {
+                            self.settings.recordingToast = ""
+                        }
+                    }
+                }
+            }
         }
 
         private func applyTextureIfNeeded(settings s: StudioXRSettings) {
@@ -536,14 +816,14 @@ struct ARStudioViewContainer: UIViewRepresentable {
             lastGeomKey = key
 
             let w = s.panelWidth
-            let leftExtLen: Float = 6.0 * w      // 좌측 여유 연장 (3.0m)
-            let leftLen: Float = 16.0 * w        // 좌측 평면 (8.0m)
-            let cornerArcLen: Float = 9.0 * w    // 좌/우 라운드 코너 (4.5m)
-            let frontLen: Float = 14.0 * w       // 정면 평면 (7.0m)
-            let rightLen: Float = 33.0 * w       // 우측 평면 (16.5m)
-            let rightReturnLen: Float = 9.0 * w  // 우측 하단 꺾임 (4.5m)
+            let leftExtLen: Float = 6.0 * w
+            let leftLen: Float = 16.0 * w
+            let cornerArcLen: Float = 9.0 * w
+            let frontLen: Float = 14.0 * w
+            let rightLen: Float = 33.0 * w
+            let rightReturnLen: Float = 9.0 * w
 
-            let mainTotalLen: Float = leftLen + cornerArcLen + frontLen + cornerArcLen + rightLen // 40.5m (UV 0~1 기준)
+            let mainTotalLen: Float = leftLen + cornerArcLen + frontLen + cornerArcLen + rightLen
             let R: Float = cornerArcLen / (.pi * 0.5)
             let halfFront = frontLen * 0.5
 
@@ -552,12 +832,11 @@ struct ARStudioViewContainer: UIViewRepresentable {
                 let z: Float
                 let nx: Float
                 let nz: Float
-                let dist: Float // 메인 40.5m 시작점 기준 거리 (좌측 연장은 음수)
+                let dist: Float
             }
 
             var path: [PathPt] = []
 
-            // 0. 좌측 여유 연장 (3.0m): z = R + leftLen + leftExtLen -> R + leftLen
             let leftExtSteps = 6
             for i in 0..<leftExtSteps {
                 let f = Float(i) / Float(leftExtSteps)
@@ -568,7 +847,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             var curDist: Float = 0.0
 
-            // 1. 좌측 평면 (1~16번, 8.0m)
             let leftSteps = 16
             for i in 0..<leftSteps {
                 let f = Float(i) / Float(leftSteps)
@@ -577,7 +855,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += leftLen
 
-            // 2. 좌측 90도 라운드 코너 (17~25번, 4.5m)
             let cornerSteps = 18
             for i in 0..<cornerSteps {
                 let f = Float(i) / Float(cornerSteps)
@@ -588,7 +865,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += cornerArcLen
 
-            // 3. 정면 평면 (26~39번, 7.0m)
             let frontSteps = 14
             for i in 0..<frontSteps {
                 let f = Float(i) / Float(frontSteps)
@@ -597,7 +873,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += frontLen
 
-            // 4. 우측 90도 라운드 코너 (40~48번, 4.5m)
             for i in 0..<cornerSteps {
                 let f = Float(i) / Float(cornerSteps)
                 let a = -(Float.pi * 0.5) + f * (Float.pi * 0.5)
@@ -607,7 +882,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += cornerArcLen
 
-            // 5. 우측 평면 (49~81번, 16.5m)
             let rightSteps = 33
             for i in 0..<rightSteps {
                 let f = Float(i) / Float(rightSteps)
@@ -616,7 +890,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += rightLen
 
-            // 6. 우측 하단 꺾임 (4.5m): x = halfFront + R -> halfFront + R - rightReturnLen, z = R + rightLen
             let returnSteps = 9
             for i in 0...returnSteps {
                 let f = Float(i) / Float(returnSteps)
