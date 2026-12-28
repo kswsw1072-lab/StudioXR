@@ -30,6 +30,12 @@ targets:
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+          UISceneConfigurations:
+            UIWindowSceneSessionRoleExternalDisplayNonInteractive:
+              - UISceneConfigurationName: ExternalDisplay
+                UISceneDelegateClassName: ExternalDisplaySceneDelegate
         NSCameraUsageDescription: "AR 트래킹 및 가상 천장 합성을 위해 카메라 접근 권한이 필요합니다."
         NSPhotoLibraryUsageDescription: "배경 이미지를 불러오기 위해 사진첩 접근 권한이 필요합니다."
         NSPhotoLibraryAddUsageDescription: "녹화된 XR 영상을 사진첩에 저장하기 위해 접근 권한이 필요합니다."
