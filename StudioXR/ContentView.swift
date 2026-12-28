@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import ARKit
 import SceneKit
 import PhotosUI
@@ -16,7 +17,7 @@ enum BackgroundPreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - XR 설정 모델 (301st ㄷ자 실측 + 16:9 정사이즈 + 클린피드 녹화)
+// MARK: - XR 설정 모델 (301st ㄷ자 실측 + 16:9 정사이즈 + HDMI 클린 피드 + 자체 녹화)
 class StudioXRSettings: ObservableObject {
     // 기본값 상수
     static let defaultPanelWidth: Float = 0.50
@@ -49,10 +50,12 @@ class StudioXRSettings: ObservableObject {
     @Published var brightness: Float = defaultBrightness
     @Published var warmth: Float = defaultWarmth
 
-    // 카메라, 가이드 및 클린 피드
+    // 카메라, 가이드, 클린 피드 및 HDMI 상태
     @Published var zoomScale: CGFloat = defaultZoomScale
     @Published var showGuideLine: Bool = true
     @Published var showControls: Bool = true
+    @Published var hdmiConnected: Bool = false
+    @Published var hdmiRotate180: Bool = false
 
     // 녹화 상태
     @Published var isRecording: Bool = false
@@ -105,6 +108,101 @@ class StudioXRSettings: ObservableObject {
     }
 }
 
+// MARK: - 외부 HDMI 디스플레이 연결 매니저
+final class ExternalDisplayManager {
+    static let shared = ExternalDisplayManager()
+
+    weak var coordinator: ARStudioViewContainer.Coordinator?
+    weak var externalARView: ARSCNView?
+    weak var externalContainerView: UIView?
+    var onConnectionChanged: ((Bool) -> Void)?
+
+    var isConnected: Bool { externalARView != nil }
+
+    func attach(arView: ARSCNView, container: UIView) {
+        externalARView = arView
+        externalContainerView = container
+        coordinator?.bindExternalDisplay(arView: arView, container: container)
+        onConnectionChanged?(true)
+    }
+
+    func detach() {
+        externalARView = nil
+        externalContainerView = nil
+        coordinator?.unbindExternalDisplay()
+        onConnectionChanged?(false)
+    }
+}
+
+// MARK: - 외부 HDMI 전용 16:9 뷰 컨트롤러 (UI·가이드·여백 없음)
+final class ExternalDisplayViewController: UIViewController {
+    private let containerView = UIView()
+    private let arView = ARSCNView(frame: .zero)
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+
+        containerView.backgroundColor = .black
+        containerView.clipsToBounds = true
+        containerView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(containerView)
+
+        let fillWidth = containerView.widthAnchor.constraint(equalTo: view.widthAnchor)
+        fillWidth.priority = .defaultHigh
+        let fillHeight = containerView.heightAnchor.constraint(equalTo: view.heightAnchor)
+        fillHeight.priority = .defaultHigh
+
+        NSLayoutConstraint.activate([
+            containerView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            containerView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            containerView.widthAnchor.constraint(equalTo: containerView.heightAnchor, multiplier: 16.0 / 9.0),
+            containerView.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor),
+            containerView.heightAnchor.constraint(lessThanOrEqualTo: view.heightAnchor),
+            fillWidth,
+            fillHeight
+        ])
+
+        arView.backgroundColor = .black
+        arView.contentMode = .scaleAspectFit
+        arView.automaticallyUpdatesLighting = false
+        arView.autoenablesDefaultLighting = false
+        arView.isPlaying = true
+        arView.scene = SCNScene()
+        arView.translatesAutoresizingMaskIntoConstraints = false
+        containerView.addSubview(arView)
+
+        NSLayoutConstraint.activate([
+            arView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
+            arView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
+            arView.topAnchor.constraint(equalTo: containerView.topAnchor),
+            arView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor)
+        ])
+
+        ExternalDisplayManager.shared.attach(arView: arView, container: containerView)
+    }
+}
+
+// MARK: - 외부 HDMI 씬 델리게이트 (Info.plist 매니페스트와 연결)
+@objc(ExternalDisplaySceneDelegate)
+final class ExternalDisplaySceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard let windowScene = scene as? UIWindowScene else { return }
+        let window = UIWindow(windowScene: windowScene)
+        window.rootViewController = ExternalDisplayViewController()
+        window.isHidden = false
+        self.window = window
+    }
+
+    func sceneDidDisconnect(_ scene: UIScene) {
+        ExternalDisplayManager.shared.detach()
+        window?.isHidden = true
+        window = nil
+    }
+}
+
 // MARK: - 메인 화면
 struct ContentView: View {
     @StateObject private var settings = StudioXRSettings()
@@ -117,79 +215,98 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            // 배경 검은색 (16:9 정사이즈 시 좌우 얇은 여백)
-            Color.black.ignoresSafeArea()
+            // 1. 전체 화면 기준 16:9 AR 뷰 + 우측 검은 여백 전용 REC 버튼
+            GeometryReader { geo in
+                let screenW = geo.size.width
+                let screenH = max(geo.size.height, 1)
+                let targetAspect: CGFloat = 16.0 / 9.0
+                let videoW: CGFloat = (screenW / screenH > targetAspect) ? (screenH * targetAspect) : screenW
+                let videoH: CGFloat = (screenW / screenH > targetAspect) ? screenH : (screenW / targetAspect)
+                let sideMargin: CGFloat = max((screenW - videoW) * 0.5, 0)
 
-            // 1. ARKit + SceneKit 뷰 (16:9 정사이즈 고정)
-            ARStudioViewContainer(settings: settings)
-                .aspectRatio(16.0 / 9.0, contentMode: .fit)
-                .scaleEffect(settings.zoomScale)
-                .clipped()
-                .onTapGesture(count: 2) {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        settings.showControls.toggle()
-                    }
-                }
+                ZStack {
+                    Color.black
 
-            // 2. 클린 피드 상태: 오른쪽 얇은 검은 여백에 소형 REC 버튼 배치
-            if !settings.showControls {
-                HStack {
-                    Spacer()
-                    VStack(spacing: 8) {
-                        if settings.isRecording {
-                            HStack(spacing: 3) {
-                                Circle()
-                                    .fill(Color.red)
-                                    .frame(width: 6, height: 6)
-                                Text(formatTime(settings.recordingSeconds))
-                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
-                                    .foregroundColor(.white)
+                    // ARKit + SceneKit 뷰 (정확한 16:9 고정)
+                    ARStudioViewContainer(settings: settings)
+                        .frame(width: videoW, height: videoH)
+                        .scaleEffect(settings.zoomScale)
+                        .clipped()
+                        .position(x: screenW * 0.5, y: screenH * 0.5)
+                        .onTapGesture(count: 2) {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                settings.showControls.toggle()
                             }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Color.black.opacity(0.65))
-                            .cornerRadius(5)
                         }
 
-                        Button {
-                            settings.recordToggleTrigger += 1
-                        } label: {
-                            ZStack {
-                                Circle()
-                                    .stroke(Color.white, lineWidth: 2.5)
-                                    .frame(width: 42, height: 42)
-                                if settings.isRecording {
-                                    RoundedRectangle(cornerRadius: 4)
-                                        .fill(Color.red)
-                                        .frame(width: 17, height: 17)
-                                } else {
+                    // 클린 피드 상태: 오른쪽 검은 여백 안에만 REC 버튼 배치 (영상 침범 방지)
+                    if !settings.showControls && sideMargin >= 24 {
+                        let btnOuter = min(max(sideMargin - 20, 24), 44)
+                        let btnInnerCircle = btnOuter * 0.72
+                        let btnInnerSquare = btnOuter * 0.40
+
+                        VStack(spacing: 6) {
+                            if settings.isRecording {
+                                HStack(spacing: 3) {
                                     Circle()
                                         .fill(Color.red)
-                                        .frame(width: 32, height: 32)
+                                        .frame(width: 5, height: 5)
+                                    Text(formatTime(settings.recordingSeconds))
+                                        .font(.system(size: 9, weight: .bold).monospacedDigit())
+                                        .foregroundColor(.white)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.65)
+                                }
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 3)
+                                .frame(maxWidth: max(sideMargin - 8, 20))
+                                .background(Color.black.opacity(0.7))
+                                .cornerRadius(4)
+                            }
+
+                            Button {
+                                settings.recordToggleTrigger += 1
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .stroke(Color.white, lineWidth: 2.2)
+                                        .frame(width: btnOuter, height: btnOuter)
+                                    if settings.isRecording {
+                                        RoundedRectangle(cornerRadius: 3.5)
+                                            .fill(Color.red)
+                                            .frame(width: btnInnerSquare, height: btnInnerSquare)
+                                    } else {
+                                        Circle()
+                                            .fill(Color.red)
+                                            .frame(width: btnInnerCircle, height: btnInnerCircle)
+                                    }
                                 }
                             }
-                        }
 
-                        Text(settings.isRecording ? "중지" : "REC")
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.white.opacity(0.85))
-
-                        if !settings.recordingToast.isEmpty {
-                            Text(settings.recordingToast)
+                            Text(settings.isRecording ? "중지" : "REC")
                                 .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.green)
-                                .multilineTextAlignment(.center)
-                                .frame(width: 52)
-                                .padding(4)
-                                .background(Color.black.opacity(0.75))
-                                .cornerRadius(5)
+                                .foregroundColor(.white.opacity(0.85))
+                                .lineLimit(1)
+
+                            if !settings.recordingToast.isEmpty {
+                                Text(settings.recordingToast)
+                                    .font(.system(size: 8, weight: .bold))
+                                    .foregroundColor(.green)
+                                    .multilineTextAlignment(.center)
+                                    .frame(maxWidth: max(sideMargin - 8, 20))
+                                    .padding(3)
+                                    .background(Color.black.opacity(0.75))
+                                    .cornerRadius(4)
+                            }
                         }
+                        .frame(width: sideMargin)
+                        .position(x: screenW - sideMargin * 0.5, y: screenH * 0.5)
                     }
-                    .padding(.trailing, 6)
                 }
             }
+            .ignoresSafeArea()
 
-            // 3. 컨트롤 오버레이 (클린 피드 시 완전 숨김)
+            // 2. 컨트롤 오버레이 (Safe Area 자동 적용, HDMI 외부 출력에는 절대 나가지 않음)
             if settings.showControls {
                 HStack {
                     // 왼쪽 상단: 빠른 액션 & 배경 프리셋
@@ -310,6 +427,24 @@ struct ContentView: View {
                                         .font(.caption)
                                         .tint(.green)
                                 } else {
+                                    // HDMI 외부 출력 상태 표시
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(settings.hdmiConnected ? Color.green : Color.gray)
+                                            .frame(width: 8, height: 8)
+                                        Text(settings.hdmiConnected ? "HDMI 출력: 연결됨 (순수 16:9)" : "HDMI 출력: 대기 중")
+                                            .font(.caption.bold())
+                                            .foregroundColor(settings.hdmiConnected ? .green : .white.opacity(0.7))
+                                        Spacer()
+                                    }
+                                    .padding(8)
+                                    .background(Color.black.opacity(0.35))
+                                    .cornerRadius(8)
+
+                                    Toggle("HDMI 화면 180° 회전", isOn: $settings.hdmiRotate180)
+                                        .font(.caption)
+                                        .tint(.cyan)
+
                                     VStack(alignment: .leading, spacing: 4) {
                                         HStack(spacing: 6) {
                                             Text("디지털 줌 (16:9 정사이즈)")
@@ -345,7 +480,7 @@ struct ContentView: View {
                                             .cornerRadius(8)
                                     }
 
-                                    Text("• 방송 송출과 동일한 16:9 원본 화각으로 상하 크롭 없이 출력됩니다.\n• 클린 피드 상태에서 오른쪽 여백의 REC 버튼으로 순수 16:9 영상만 사진첩에 저장할 수 있습니다.")
+                                    Text("• HDMI 연결 시 UI·REC 버튼·가이드선·여백이 없는 순수 16:9 영상만 자동 송출됩니다.\n• 클린 피드 상태에서 오른쪽 여백의 REC 버튼으로 아이폰 사진첩에 직접 녹화할 수 있습니다.")
                                         .font(.caption2)
                                         .foregroundColor(.white.opacity(0.75))
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -427,7 +562,7 @@ class ARVideoRecorder {
     private var videoHeight: Int = 0
 
     func start(view: ARSCNView) -> Bool {
-        let scale = min(UIScreen.main.scale, 2.0)
+        let scale = min(view.window?.windowScene?.screen.scale ?? 2.0, 2.0)
         let w = Int(view.bounds.width * scale) & ~1
         let h = Int(view.bounds.height * scale) & ~1
         guard w > 0, h > 0 else { return false }
@@ -563,7 +698,7 @@ class ARVideoRecorder {
     }
 }
 
-// MARK: - ARSCNView 래퍼 (16:9 정사이즈 고정)
+// MARK: - ARSCNView 래퍼 (16:9 정사이즈 + 외부 HDMI 듀얼 출력 동기화)
 struct ARStudioViewContainer: UIViewRepresentable {
     @ObservedObject var settings: StudioXRSettings
 
@@ -603,10 +738,23 @@ struct ARStudioViewContainer: UIViewRepresentable {
     // MARK: - 301st ㄷ자 + 좌측 연장 + 우측 4.5m 꺾임 3D 메쉬 엔진
     class Coordinator {
         private var settings: StudioXRSettings
+
+        private weak var mainARView: ARSCNView?
+        private weak var extARView: ARSCNView?
+        private weak var extContainerView: UIView?
+
         private let anchorNode = SCNNode()
         private let wallNode = SCNNode()
         private let guideNode = SCNNode()
         private let wallMaterial = SCNMaterial()
+
+        // 외부 HDMI 전용 노드 및 머티리얼 (guideNode 완전 제외)
+        private let extAnchorNode = SCNNode()
+        private let extWallNode = SCNNode()
+        private let extWallMaterial = SCNMaterial()
+
+        private var cachedSources: [SCNGeometrySource] = []
+        private var cachedElements: [SCNGeometryElement] = []
 
         private let recorder = ARVideoRecorder()
         private var recordTimer: Timer?
@@ -619,46 +767,107 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private var lastGeomKey: String = ""
         private var presetImageCache: [BackgroundPreset: UIImage] = [:]
 
+        private static let fragmentShader = """
+        uniform float uCropBottom;
+        uniform float uFeather;
+        uniform float uBrightness;
+        uniform float uWarmth;
+
+        #pragma body
+        float maxV = max(1.0 - uCropBottom, 0.01);
+        float bottomDist = clamp((maxV - _surface.diffuseTexcoord.y) / maxV, 0.0, 1.0);
+        float alphaFade = 1.0;
+        if (uFeather > 0.001) {
+            alphaFade = smoothstep(0.0, uFeather, bottomDist);
+        }
+        vec3 col = _output.color.rgb * uBrightness;
+        col.r *= (1.0 + uWarmth * 0.25);
+        col.b *= (1.0 - uWarmth * 0.25);
+        _output.color = vec4(clamp(col, 0.0, 1.0), _output.color.a * alphaFade);
+        """
+
         init(settings: StudioXRSettings) {
             self.settings = settings
         }
 
+        private func configureWallMaterial(_ mat: SCNMaterial) {
+            mat.lightingModel = .constant
+            mat.isDoubleSided = true
+            mat.blendMode = .alpha
+            mat.writesToDepthBuffer = false
+            mat.diffuse.wrapS = .clamp
+            mat.diffuse.wrapT = .clamp
+            mat.shaderModifiers = [.fragment: Self.fragmentShader]
+        }
+
         func setupScene(in arView: ARSCNView) {
-            wallMaterial.lightingModel = .constant
-            wallMaterial.isDoubleSided = true
-            wallMaterial.blendMode = .alpha
-            wallMaterial.writesToDepthBuffer = false
-            wallMaterial.diffuse.wrapS = .clamp
-            wallMaterial.diffuse.wrapT = .clamp
+            mainARView = arView
 
-            let fragmentShader = """
-            uniform float uCropBottom;
-            uniform float uFeather;
-            uniform float uBrightness;
-            uniform float uWarmth;
-
-            #pragma body
-            float maxV = max(1.0 - uCropBottom, 0.01);
-            float bottomDist = clamp((maxV - _surface.diffuseTexcoord.y) / maxV, 0.0, 1.0);
-            float alphaFade = 1.0;
-            if (uFeather > 0.001) {
-                alphaFade = smoothstep(0.0, uFeather, bottomDist);
-            }
-            vec3 col = _output.color.rgb * uBrightness;
-            col.r *= (1.0 + uWarmth * 0.25);
-            col.b *= (1.0 - uWarmth * 0.25);
-            _output.color = vec4(clamp(col, 0.0, 1.0), _output.color.a * alphaFade);
-            """
-            wallMaterial.shaderModifiers = [.fragment: fragmentShader]
+            configureWallMaterial(wallMaterial)
+            configureWallMaterial(extWallMaterial)
 
             anchorNode.position = SCNVector3(0, 0, -6.0)
             anchorNode.addChildNode(wallNode)
             anchorNode.addChildNode(guideNode)
             arView.scene.rootNode.addChildNode(anchorNode)
 
+            extAnchorNode.position = anchorNode.position
+            extAnchorNode.eulerAngles = anchorNode.eulerAngles
+            extAnchorNode.addChildNode(extWallNode)
+
             applyTextureIfNeeded(settings: settings)
             rebuildGeometryIfNeeded(settings: settings)
             updateMaterialUniforms(settings: settings)
+
+            ExternalDisplayManager.shared.coordinator = self
+            ExternalDisplayManager.shared.onConnectionChanged = { [weak self] connected in
+                DispatchQueue.main.async {
+                    self?.settings.hdmiConnected = connected
+                }
+            }
+            let alreadyConnected = ExternalDisplayManager.shared.isConnected
+            DispatchQueue.main.async {
+                self.settings.hdmiConnected = alreadyConnected
+            }
+            if let extView = ExternalDisplayManager.shared.externalARView,
+               let extContainer = ExternalDisplayManager.shared.externalContainerView {
+                bindExternalDisplay(arView: extView, container: extContainer)
+            }
+        }
+
+        func bindExternalDisplay(arView: ARSCNView, container: UIView) {
+            extARView = arView
+            extContainerView = container
+
+            extAnchorNode.removeFromParentNode()
+            arView.scene.rootNode.addChildNode(extAnchorNode)
+
+            syncTexture(to: extWallMaterial, settings: settings)
+            syncExternalGeometry()
+            updateMaterialUniforms(settings: settings)
+
+            extAnchorNode.position = anchorNode.position
+            extAnchorNode.eulerAngles = anchorNode.eulerAngles
+            extWallNode.position = wallNode.position
+            extWallNode.eulerAngles = wallNode.eulerAngles
+
+            if let mainSession = mainARView?.session {
+                arView.session = mainSession
+            }
+            arView.isPlaying = true
+            applyExternalTransform(settings: settings)
+        }
+
+        func unbindExternalDisplay() {
+            extAnchorNode.removeFromParentNode()
+            extARView = nil
+            extContainerView = nil
+        }
+
+        private func applyExternalTransform(settings s: StudioXRSettings) {
+            let angle: CGFloat = s.hdmiRotate180 ? .pi : 0.0
+            let z = s.zoomScale
+            extARView?.transform = CGAffineTransform(rotationAngle: angle).scaledBy(x: z, y: z)
         }
 
         func update(from s: StudioXRSettings, in arView: ARSCNView) {
@@ -681,12 +890,16 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             wallNode.position = SCNVector3(0, s.posY, s.depthOffset)
             wallNode.eulerAngles.y = s.yawOffset * .pi / 180.0
+            extWallNode.position = wallNode.position
+            extWallNode.eulerAngles = wallNode.eulerAngles
+
             guideNode.position = wallNode.position
             guideNode.eulerAngles = wallNode.eulerAngles
             guideNode.isHidden = !s.showGuideLine || !s.showControls
 
             rebuildGeometryIfNeeded(settings: s)
             updateMaterialUniforms(settings: s)
+            applyExternalTransform(settings: s)
         }
 
         private func toggleRecording(in arView: ARSCNView) {
@@ -720,6 +933,17 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
         }
 
+        private func syncTexture(to material: SCNMaterial, settings s: StudioXRSettings) {
+            switch s.backgroundPreset {
+            case .custom:
+                material.diffuse.wrapS = .clamp
+                material.diffuse.contents = s.customImage ?? makePresetImage(.cloudySky)
+            default:
+                material.diffuse.wrapS = .repeat
+                material.diffuse.contents = makePresetImage(s.backgroundPreset)
+            }
+        }
+
         private func applyTextureIfNeeded(settings s: StudioXRSettings) {
             let curId = s.customImage.map { ObjectIdentifier($0) }
             if s.backgroundPreset == lastPreset && curId == lastImageId {
@@ -728,14 +952,8 @@ struct ARStudioViewContainer: UIViewRepresentable {
             lastPreset = s.backgroundPreset
             lastImageId = curId
 
-            switch s.backgroundPreset {
-            case .custom:
-                wallMaterial.diffuse.wrapS = .clamp
-                wallMaterial.diffuse.contents = s.customImage ?? makePresetImage(.cloudySky)
-            default:
-                wallMaterial.diffuse.wrapS = .repeat
-                wallMaterial.diffuse.contents = makePresetImage(s.backgroundPreset)
-            }
+            syncTexture(to: wallMaterial, settings: s)
+            syncTexture(to: extWallMaterial, settings: s)
         }
 
         private func snapToFrontWall(in arView: ARSCNView) {
@@ -747,6 +965,8 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             anchorNode.position = SCNVector3(camPos.x, camPos.y, camPos.z)
             anchorNode.eulerAngles = SCNVector3(0, yaw, 0)
+            extAnchorNode.position = anchorNode.position
+            extAnchorNode.eulerAngles = anchorNode.eulerAngles
 
             DispatchQueue.main.async {
                 self.settings.depthOffset = 0.0
@@ -759,6 +979,8 @@ struct ARStudioViewContainer: UIViewRepresentable {
             guard let frame = arView.session.currentFrame else {
                 anchorNode.position = SCNVector3(0, 0, -6.0)
                 anchorNode.eulerAngles = SCNVector3(0, 0, 0)
+                extAnchorNode.position = anchorNode.position
+                extAnchorNode.eulerAngles = anchorNode.eulerAngles
                 return
             }
             let t = frame.camera.transform
@@ -771,6 +993,8 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             anchorNode.position = SCNVector3(camPos.x + dirX * 6.0, camPos.y, camPos.z + dirZ * 6.0)
             anchorNode.eulerAngles = SCNVector3(0, yaw, 0)
+            extAnchorNode.position = anchorNode.position
+            extAnchorNode.eulerAngles = anchorNode.eulerAngles
 
             DispatchQueue.main.async {
                 self.settings.depthOffset = 0.0
@@ -788,12 +1012,21 @@ struct ARStudioViewContainer: UIViewRepresentable {
             mat.m11 = scaleU
             mat.m22 = scaleV
             mat.m41 = offsetU
-            wallMaterial.diffuse.contentsTransform = mat
 
-            wallMaterial.setValue(NSNumber(value: s.cropBottom), forKey: "uCropBottom")
-            wallMaterial.setValue(NSNumber(value: s.feather), forKey: "uFeather")
-            wallMaterial.setValue(NSNumber(value: s.brightness), forKey: "uBrightness")
-            wallMaterial.setValue(NSNumber(value: s.warmth), forKey: "uWarmth")
+            for m in [wallMaterial, extWallMaterial] {
+                m.diffuse.contentsTransform = mat
+                m.setValue(NSNumber(value: s.cropBottom), forKey: "uCropBottom")
+                m.setValue(NSNumber(value: s.feather), forKey: "uFeather")
+                m.setValue(NSNumber(value: s.brightness), forKey: "uBrightness")
+                m.setValue(NSNumber(value: s.warmth), forKey: "uWarmth")
+            }
+        }
+
+        private func syncExternalGeometry() {
+            guard !cachedSources.isEmpty, !cachedElements.isEmpty else { return }
+            let extGeom = SCNGeometry(sources: cachedSources, elements: cachedElements)
+            extGeom.materials = [extWallMaterial]
+            extWallNode.geometry = extGeom
         }
 
         // 도면 비율(좌연장6 + 좌16 - 곡선9 - 정면14 - 곡선9 - 우33 + 우꺾임9) 1:1 3D 메쉬 생성
@@ -917,15 +1150,17 @@ struct ARStudioViewContainer: UIViewRepresentable {
                 }
             }
 
-            let geom = SCNGeometry(
-                sources: [
-                    SCNGeometrySource(vertices: vertices),
-                    SCNGeometrySource(textureCoordinates: uvs)
-                ],
-                elements: [SCNGeometryElement(indices: indices, primitiveType: .triangles)]
-            )
+            cachedSources = [
+                SCNGeometrySource(vertices: vertices),
+                SCNGeometrySource(textureCoordinates: uvs)
+            ]
+            cachedElements = [SCNGeometryElement(indices: indices, primitiveType: .triangles)]
+
+            let geom = SCNGeometry(sources: cachedSources, elements: cachedElements)
             geom.materials = [wallMaterial]
             wallNode.geometry = geom
+
+            syncExternalGeometry()
 
             var lineVerts: [SCNVector3] = []
             var lineIndices: [UInt32] = []
