@@ -6,6 +6,21 @@ import PhotosUI
 import AVFoundation
 import Photos
 
+// MARK: - 스튜디오 선택 (301st / 303st)
+enum StudioType: String, CaseIterable, Identifiable {
+    case studio301 = "301st"
+    case studio303 = "303st"
+
+    var id: String { rawValue }
+
+    var centerHint: String {
+        switch self {
+        case .studio301: return "32~33번"
+        case .studio303: return "22번"
+        }
+    }
+}
+
 // MARK: - 내장 배경 프리셋
 enum BackgroundPreset: String, CaseIterable, Identifiable {
     case custom = "내 사진"
@@ -17,9 +32,9 @@ enum BackgroundPreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - XR 설정 모델 (301st ㄷ자 실측 + 16:9 정사이즈 + HDMI 클린 피드 + 자체 녹화)
+// MARK: - XR 설정 모델 (301st/303st 개별 저장 + 정렬 3종 + HDMI 클린 피드 + 자체 녹화)
 class StudioXRSettings: ObservableObject {
-    // 기본값 상수
+    // 기본값 상수 (301st, 303st 모두 1칸 = 0.50m)
     static let defaultPanelWidth: Float = 0.50
     static let defaultPosY: Float = 1.50
     static let defaultCeilingHeight: Float = 6.5
@@ -34,7 +49,10 @@ class StudioXRSettings: ObservableObject {
     static let defaultWarmth: Float = 0.0
     static let defaultZoomScale: CGFloat = 1.0
 
-    // ㄷ자 실측 비율 설정 (좌연장6 + 좌16 - 곡선9 - 정면14 - 곡선9 - 우33 + 우꺾임9)
+    // 현재 선택된 스튜디오
+    @Published var selectedStudio: StudioType = .studio301
+
+    // 스튜디오 치수 및 배치 설정
     @Published var panelWidth: Float = defaultPanelWidth
     @Published var posY: Float = defaultPosY
     @Published var ceilingHeight: Float = defaultCeilingHeight
@@ -66,32 +84,69 @@ class StudioXRSettings: ObservableObject {
     // 배경 프리셋 및 커스텀 이미지
     @Published var backgroundPreset: BackgroundPreset = .custom
     @Published var customImage: UIImage? = nil
+
+    // 정렬 3종 트리거 (1초 맞춤 / 벽 감지 / 두 점 찍기)
     @Published var snapFrontTrigger: Int = 0
+    @Published var wallDetectTrigger: Int = 0
+    @Published var twoPointStep: Int = 0 // 0: 대기, 1: 1번점(좌측), 2: 2번점(우측)
+    @Published var twoPointCaptureTrigger: Int = 0
+    @Published var twoPointCancelTrigger: Int = 0
     @Published var resetAnchorTrigger: Int = 0
     @Published var statusMessage: String = ""
 
     init() {
-        loadPreset()
+        if let saved = UserDefaults.standard.string(forKey: "sxr_selectedStudio"),
+           let studio = StudioType(rawValue: saved) {
+            selectedStudio = studio
+        }
+        loadPreset(for: selectedStudio)
+    }
+
+    func selectStudio(_ studio: StudioType) {
+        guard selectedStudio != studio else { return }
+        selectedStudio = studio
+        UserDefaults.standard.set(studio.rawValue, forKey: "sxr_selectedStudio")
+        loadPreset(for: studio)
+        statusMessage = "\(studio.rawValue) 스튜디오로 전환됨 (중앙 \(studio.centerHint))"
+    }
+
+    private func key(_ name: String, for studio: StudioType) -> String {
+        "sxr_\(studio.rawValue)_\(name)"
     }
 
     func savePreset() {
         let d = UserDefaults.standard
-        d.set(panelWidth, forKey: "sxr_panelWidth")
-        d.set(posY, forKey: "sxr_posY")
-        d.set(ceilingHeight, forKey: "sxr_ceilingHeight")
-        d.set(imageOffsetX, forKey: "sxr_imageOffsetX")
-        d.set(imageScaleX, forKey: "sxr_imageScaleX")
-        d.set(cropBottom, forKey: "sxr_cropBottom")
-        d.set(feather, forKey: "sxr_feather")
-        d.set(brightness, forKey: "sxr_brightness")
-        d.set(warmth, forKey: "sxr_warmth")
-        d.set(domeCurve, forKey: "sxr_domeCurve")
-        statusMessage = "현재 스튜디오 치수/정렬 저장 완료"
+        let s = selectedStudio
+        d.set(panelWidth, forKey: key("panelWidth", for: s))
+        d.set(posY, forKey: key("posY", for: s))
+        d.set(ceilingHeight, forKey: key("ceilingHeight", for: s))
+        d.set(imageOffsetX, forKey: key("imageOffsetX", for: s))
+        d.set(imageScaleX, forKey: key("imageScaleX", for: s))
+        d.set(cropBottom, forKey: key("cropBottom", for: s))
+        d.set(feather, forKey: key("feather", for: s))
+        d.set(brightness, forKey: key("brightness", for: s))
+        d.set(warmth, forKey: key("warmth", for: s))
+        d.set(domeCurve, forKey: key("domeCurve", for: s))
+        statusMessage = "\(s.rawValue) 치수/정렬 저장 완료"
     }
 
-    func loadPreset() {
+    func loadPreset(for studio: StudioType) {
         let d = UserDefaults.standard
-        if d.object(forKey: "sxr_panelWidth") != nil {
+        let kPanel = key("panelWidth", for: studio)
+
+        if d.object(forKey: kPanel) != nil {
+            panelWidth = d.float(forKey: kPanel)
+            posY = d.float(forKey: key("posY", for: studio))
+            ceilingHeight = d.float(forKey: key("ceilingHeight", for: studio))
+            imageOffsetX = d.float(forKey: key("imageOffsetX", for: studio))
+            imageScaleX = d.float(forKey: key("imageScaleX", for: studio))
+            cropBottom = d.float(forKey: key("cropBottom", for: studio))
+            feather = d.float(forKey: key("feather", for: studio))
+            brightness = d.float(forKey: key("brightness", for: studio))
+            warmth = d.float(forKey: key("warmth", for: studio))
+            domeCurve = d.float(forKey: key("domeCurve", for: studio))
+        } else if studio == .studio301 && d.object(forKey: "sxr_panelWidth") != nil {
+            // 기존 301st 저장값 호환 불러오기
             panelWidth = d.float(forKey: "sxr_panelWidth")
             posY = d.float(forKey: "sxr_posY")
             ceilingHeight = d.float(forKey: "sxr_ceilingHeight")
@@ -100,11 +155,25 @@ class StudioXRSettings: ObservableObject {
             brightness = d.float(forKey: "sxr_brightness")
             warmth = d.float(forKey: "sxr_warmth")
             domeCurve = d.float(forKey: "sxr_domeCurve")
+            if d.object(forKey: "sxr_imageScaleX") != nil {
+                imageOffsetX = d.float(forKey: "sxr_imageOffsetX")
+                imageScaleX = d.float(forKey: "sxr_imageScaleX")
+            }
+        } else {
+            // 해당 스튜디오 최초 실행 시 기본값 적용
+            panelWidth = Self.defaultPanelWidth
+            posY = Self.defaultPosY
+            ceilingHeight = Self.defaultCeilingHeight
+            imageOffsetX = Self.defaultImageOffsetX
+            imageScaleX = Self.defaultImageScaleX
+            cropBottom = Self.defaultCropBottom
+            feather = Self.defaultFeather
+            brightness = Self.defaultBrightness
+            warmth = Self.defaultWarmth
+            domeCurve = Self.defaultDomeCurve
         }
-        if d.object(forKey: "sxr_imageScaleX") != nil {
-            imageOffsetX = d.float(forKey: "sxr_imageOffsetX")
-            imageScaleX = d.float(forKey: "sxr_imageScaleX")
-        }
+        depthOffset = Self.defaultDepthOffset
+        yawOffset = Self.defaultYawOffset
     }
 }
 
@@ -134,7 +203,7 @@ final class ExternalDisplayManager {
     }
 }
 
-// MARK: - 외부 HDMI 전용 16:9 뷰 컨트롤러 (UI·가이드·여백 없음)
+// MARK: - 외부 HDMI 전용 16:9 뷰 컨트롤러 (UI·가이드·십자선·여백 없음)
 final class ExternalDisplayViewController: UIViewController {
     private let containerView = UIView()
     private let arView = ARSCNView(frame: .zero)
@@ -215,7 +284,7 @@ struct ContentView: View {
 
     var body: some View {
         ZStack {
-            // 1. 전체 화면 기준 16:9 AR 뷰 + 우측 검은 여백 전용 REC 버튼
+            // 1. 전체 화면 기준 16:9 AR 뷰 + 십자 조준선(두 점 찍기용) + 우측 검은 여백 REC 버튼
             GeometryReader { geo in
                 let screenW = geo.size.width
                 let screenH = max(geo.size.height, 1)
@@ -234,13 +303,34 @@ struct ContentView: View {
                         .clipped()
                         .position(x: screenW * 0.5, y: screenH * 0.5)
                         .onTapGesture(count: 2) {
+                            guard settings.twoPointStep == 0 else { return }
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 settings.showControls.toggle()
                             }
                         }
 
+                    // 두 점 찍기 모드: 중앙 십자 조준선 (아이폰 화면에만 표시, HDMI에는 안 나감)
+                    if settings.twoPointStep > 0 {
+                        ZStack {
+                            Circle()
+                                .stroke(Color.yellow, lineWidth: 2)
+                                .frame(width: 44, height: 44)
+                            Rectangle()
+                                .fill(Color.yellow)
+                                .frame(width: 58, height: 2)
+                            Rectangle()
+                                .fill(Color.yellow)
+                                .frame(width: 2, height: 58)
+                            Circle()
+                                .fill(Color.red)
+                                .frame(width: 6, height: 6)
+                        }
+                        .allowsHitTesting(false)
+                        .position(x: screenW * 0.5, y: screenH * 0.5)
+                    }
+
                     // 클린 피드 상태: 오른쪽 검은 여백 안에만 REC 버튼 배치 (영상 침범 방지)
-                    if !settings.showControls && sideMargin >= 24 {
+                    if !settings.showControls && settings.twoPointStep == 0 && sideMargin >= 24 {
                         let btnOuter = min(max(sideMargin - 20, 24), 44)
                         let btnInnerCircle = btnOuter * 0.72
                         let btnInnerSquare = btnOuter * 0.40
@@ -306,19 +396,81 @@ struct ContentView: View {
             }
             .ignoresSafeArea()
 
-            // 2. 컨트롤 오버레이 (Safe Area 자동 적용, HDMI 외부 출력에는 절대 나가지 않음)
-            if settings.showControls {
-                HStack {
-                    // 왼쪽 상단: 빠른 액션 & 배경 프리셋
-                    VStack(alignment: .leading, spacing: 8) {
-                        PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-                            Label("배경 이미지 불러오기", systemImage: "photo.on.rectangle.angled")
-                                .font(.caption.bold())
+            // 2. 두 점 찍기 전용 하단 가이드 & 찍기 버튼
+            if settings.twoPointStep > 0 {
+                VStack {
+                    Text(settings.twoPointStep == 1
+                         ? "STEP 1: 정면 평면 벽의 [좌측 지점]에 십자(+)를 맞추고 아래 버튼을 누르세요"
+                         : "STEP 2: 정면 평면 벽의 [우측 지점]에 십자(+)를 맞추고 아래 버튼을 누르세요")
+                        .font(.caption.bold())
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.yellow.opacity(0.95))
+                        .cornerRadius(8)
+                        .padding(.top, 16)
+
+                    Spacer()
+
+                    HStack(spacing: 12) {
+                        Button {
+                            settings.twoPointCancelTrigger += 1
+                        } label: {
+                            Text("취소")
+                                .font(.subheadline.bold())
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 12)
+                                .background(Color.black.opacity(0.75))
                                 .foregroundColor(.white)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(.ultraThinMaterial)
-                                .cornerRadius(8)
+                                .cornerRadius(10)
+                        }
+
+                        Button {
+                            settings.twoPointCaptureTrigger += 1
+                        } label: {
+                            Label(settings.twoPointStep == 1 ? "1번 점(좌측) 찍기" : "2번 점(우측) 찍기", systemImage: "plus.viewfinder")
+                                .font(.subheadline.bold())
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 12)
+                                .background(Color.orange)
+                                .foregroundColor(.white)
+                                .cornerRadius(10)
+                        }
+                    }
+                    .padding(.bottom, 22)
+                }
+            }
+
+            // 3. 컨트롤 오버레이 (Safe Area 자동 적용, HDMI 외부 출력에는 절대 나가지 않음)
+            if settings.showControls && settings.twoPointStep == 0 {
+                HStack {
+                    // 왼쪽 상단: 스튜디오 선택, 배경 프리셋, 정렬 3종 세트
+                    VStack(alignment: .leading, spacing: 8) {
+                        // 스튜디오 전환 스위치 (301st / 303st)
+                        HStack(spacing: 6) {
+                            ForEach(StudioType.allCases) { studio in
+                                Button {
+                                    settings.selectStudio(studio)
+                                } label: {
+                                    Text(studio.rawValue)
+                                        .font(.caption.bold())
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(settings.selectedStudio == studio ? Color.orange : Color.black.opacity(0.6))
+                                        .foregroundColor(.white)
+                                        .cornerRadius(7)
+                                }
+                            }
+
+                            PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
+                                Label("내 사진", systemImage: "photo.on.rectangle.angled")
+                                    .font(.caption.bold())
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(.ultraThinMaterial)
+                                    .cornerRadius(7)
+                            }
                         }
 
                         // 내장 배경 프리셋 선택
@@ -338,29 +490,54 @@ struct ContentView: View {
                             }
                         }
 
-                        // 정면 1초 맞춤 + 위치 초기화 버튼
-                        HStack(spacing: 6) {
+                        // 정렬 3종 세트 (1초 맞춤 / 벽 감지 / 두 점 찍기) + 초기화
+                        HStack(spacing: 5) {
                             Button {
                                 settings.snapFrontTrigger += 1
                             } label: {
-                                Label("정면 중앙(32~33번) 1초 맞춤", systemImage: "scope")
-                                    .font(.caption.bold())
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .background(Color.blue.opacity(0.85))
+                                Label("1초 맞춤", systemImage: "scope")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 7)
+                                    .background(Color.blue.opacity(0.88))
                                     .foregroundColor(.white)
-                                    .cornerRadius(8)
+                                    .cornerRadius(7)
+                            }
+
+                            Button {
+                                settings.wallDetectTrigger += 1
+                            } label: {
+                                Label("벽 감지", systemImage: "viewfinder")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 7)
+                                    .background(Color.teal.opacity(0.88))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(7)
+                            }
+
+                            Button {
+                                settings.twoPointStep = 1
+                                settings.statusMessage = ""
+                            } label: {
+                                Label("두 점 찍기", systemImage: "line.diagonal")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 7)
+                                    .background(Color.purple.opacity(0.88))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(7)
                             }
 
                             Button {
                                 settings.resetAnchorTrigger += 1
                             } label: {
                                 Image(systemName: "arrow.counterclockwise")
-                                    .font(.caption.bold())
-                                    .padding(8)
+                                    .font(.system(size: 11, weight: .bold))
+                                    .padding(7)
                                     .background(Color.black.opacity(0.65))
                                     .foregroundColor(.white)
-                                    .cornerRadius(8)
+                                    .cornerRadius(7)
                             }
                         }
 
@@ -370,7 +547,7 @@ struct ContentView: View {
                             Label("클린 피드 (UI·가이드 숨김)", systemImage: "eye.slash")
                                 .font(.caption.bold())
                                 .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
+                                .padding(.vertical, 7)
                                 .background(Color.red.opacity(0.75))
                                 .foregroundColor(.white)
                                 .cornerRadius(8)
@@ -381,7 +558,7 @@ struct ContentView: View {
                                 .font(.caption2.bold())
                                 .foregroundColor(.green)
                                 .padding(6)
-                                .background(Color.black.opacity(0.65))
+                                .background(Color.black.opacity(0.7))
                                 .cornerRadius(6)
                         }
 
@@ -401,7 +578,7 @@ struct ContentView: View {
                     // 오른쪽 사이드 컨트롤 패널
                     VStack(spacing: 10) {
                         Picker("", selection: $activeTab) {
-                            Text("ㄷ자 배치").tag(0)
+                            Text("\(settings.selectedStudio.rawValue) 배치").tag(0)
                             Text("정렬/색감").tag(1)
                             Text("카메라/저장").tag(2)
                         }
@@ -471,7 +648,7 @@ struct ContentView: View {
                                     Button {
                                         settings.savePreset()
                                     } label: {
-                                        Label("현재 치수/정렬 저장", systemImage: "square.and.arrow.down.fill")
+                                        Label("\(settings.selectedStudio.rawValue) 치수/정렬 저장", systemImage: "square.and.arrow.down.fill")
                                             .font(.caption.bold())
                                             .frame(maxWidth: .infinity)
                                             .padding(.vertical, 8)
@@ -480,7 +657,7 @@ struct ContentView: View {
                                             .cornerRadius(8)
                                     }
 
-                                    Text("• HDMI 연결 시 UI·REC 버튼·가이드선·여백이 없는 순수 16:9 영상만 자동 송출됩니다.\n• 클린 피드 상태에서 오른쪽 여백의 REC 버튼으로 아이폰 사진첩에 직접 녹화할 수 있습니다.")
+                                    Text("• 301st / 303st 설정은 서로 분리되어 저장됩니다.\n• HDMI 연결 시 UI·REC 버튼·십자선·가이드선·여백이 없는 순수 16:9 영상만 자동 송출됩니다.")
                                         .font(.caption2)
                                         .foregroundColor(.white.opacity(0.75))
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -698,7 +875,7 @@ class ARVideoRecorder {
     }
 }
 
-// MARK: - ARSCNView 래퍼 (16:9 정사이즈 + 외부 HDMI 듀얼 출력 동기화)
+// MARK: - ARSCNView 래퍼 (16:9 정사이즈 + 외부 HDMI 듀얼 출력 + 정렬 3종 엔진)
 struct ARStudioViewContainer: UIViewRepresentable {
     @ObservedObject var settings: StudioXRSettings
 
@@ -717,6 +894,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity
+        config.planeDetection = [.vertical] // 자동 벽 감지 & 두 점 찍기 정확도 향상
 
         // 고해상도 16:9 방송 비율 포맷 우선 선택
         if let wide16x9 = ARWorldTrackingConfiguration.supportedVideoFormats
@@ -735,7 +913,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
         context.coordinator.update(from: settings, in: uiView)
     }
 
-    // MARK: - 301st ㄷ자 + 좌측 연장 + 우측 4.5m 꺾임 3D 메쉬 엔진
+    // MARK: - 301st / 303st 3D 메쉬 & 정렬 & 프랙탈 하늘 엔진
     class Coordinator {
         private var settings: StudioXRSettings
 
@@ -748,10 +926,20 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private let guideNode = SCNNode()
         private let wallMaterial = SCNMaterial()
 
-        // 외부 HDMI 전용 노드 및 머티리얼 (guideNode 완전 제외)
+        // 외부 HDMI 전용 노드 및 머티리얼 (guideNode·마커 완전 제외)
         private let extAnchorNode = SCNNode()
         private let extWallNode = SCNNode()
         private let extWallMaterial = SCNMaterial()
+
+        // 두 점 찍기 임시 포인트 & 마커 (아이폰 화면 전용)
+        private var twoPointFirst: SIMD3<Float>? = nil
+        private var markerNode1: SCNNode? = nil
+
+        // 1초 맞춤(0.3초 평균화) 샘플링용
+        private var snapSamplesPos: [SIMD3<Float>] = []
+        private var snapSamplesSin: [Float] = []
+        private var snapSamplesCos: [Float] = []
+        private var snapTimer: Timer? = nil
 
         private var cachedSources: [SCNGeometrySource] = []
         private var cachedElements: [SCNGeometryElement] = []
@@ -760,6 +948,9 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private var recordTimer: Timer?
 
         private var lastSnapTrigger: Int = 0
+        private var lastWallDetectTrigger: Int = 0
+        private var lastTwoPointCaptureTrigger: Int = 0
+        private var lastTwoPointCancelTrigger: Int = 0
         private var lastResetAnchorTrigger: Int = 0
         private var lastRecordToggleTrigger: Int = 0
         private var lastPreset: BackgroundPreset? = nil
@@ -873,7 +1064,22 @@ struct ARStudioViewContainer: UIViewRepresentable {
         func update(from s: StudioXRSettings, in arView: ARSCNView) {
             if s.snapFrontTrigger != lastSnapTrigger {
                 lastSnapTrigger = s.snapFrontTrigger
-                snapToFrontWall(in: arView)
+                startAveragedSnapToFrontWall(in: arView)
+            }
+
+            if s.wallDetectTrigger != lastWallDetectTrigger {
+                lastWallDetectTrigger = s.wallDetectTrigger
+                detectAndSnapVerticalWall(in: arView)
+            }
+
+            if s.twoPointCaptureTrigger != lastTwoPointCaptureTrigger {
+                lastTwoPointCaptureTrigger = s.twoPointCaptureTrigger
+                captureTwoPointStep(in: arView)
+            }
+
+            if s.twoPointCancelTrigger != lastTwoPointCancelTrigger {
+                lastTwoPointCancelTrigger = s.twoPointCancelTrigger
+                cancelTwoPointMode()
             }
 
             if s.resetAnchorTrigger != lastResetAnchorTrigger {
@@ -895,11 +1101,258 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             guideNode.position = wallNode.position
             guideNode.eulerAngles = wallNode.eulerAngles
-            guideNode.isHidden = !s.showGuideLine || !s.showControls
+            guideNode.isHidden = !s.showGuideLine || !s.showControls || s.twoPointStep > 0
 
             rebuildGeometryIfNeeded(settings: s)
             updateMaterialUniforms(settings: s)
             applyExternalTransform(settings: s)
+        }
+
+        private func applyAnchorTransform(position: SIMD3<Float>, yaw: Float, message: String) {
+            anchorNode.position = SCNVector3(position.x, position.y, position.z)
+            anchorNode.eulerAngles = SCNVector3(0, yaw, 0)
+            extAnchorNode.position = anchorNode.position
+            extAnchorNode.eulerAngles = anchorNode.eulerAngles
+
+            DispatchQueue.main.async {
+                self.settings.depthOffset = 0.0
+                self.settings.yawOffset = 0.0
+                self.settings.statusMessage = message
+            }
+        }
+
+        // MARK: - 정렬 1: 1초 맞춤 (0.3초 동안 카메라 각도 평균 보정)
+        private func startAveragedSnapToFrontWall(in arView: ARSCNView) {
+            snapTimer?.invalidate()
+            snapSamplesPos.removeAll()
+            snapSamplesSin.removeAll()
+            snapSamplesCos.removeAll()
+
+            DispatchQueue.main.async {
+                self.settings.statusMessage = "정면 각도 안정화 측정 중..."
+            }
+
+            var ticks = 0
+            snapTimer = Timer.scheduledTimer(withTimeInterval: 0.03, repeats: true) { [weak self, weak arView] timer in
+                guard let self = self, let arView = arView else {
+                    timer.invalidate()
+                    return
+                }
+                if let frame = arView.session.currentFrame {
+                    let t = frame.camera.transform
+                    let pos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+                    let forward = SIMD3<Float>(-t.columns.2.x, 0, -t.columns.2.z)
+                    let yaw = atan2(-forward.x, -forward.z)
+                    self.snapSamplesPos.append(pos)
+                    self.snapSamplesSin.append(sin(yaw))
+                    self.snapSamplesCos.append(cos(yaw))
+                }
+                ticks += 1
+                if ticks >= 10 {
+                    timer.invalidate()
+                    self.snapTimer = nil
+                    guard !self.snapSamplesPos.isEmpty else { return }
+                    let count = Float(self.snapSamplesPos.count)
+                    let avgPos = self.snapSamplesPos.reduce(SIMD3<Float>(0, 0, 0), +) / count
+                    let avgSin = self.snapSamplesSin.reduce(0, +) / count
+                    let avgCos = self.snapSamplesCos.reduce(0, +) / count
+                    let avgYaw = atan2(avgSin, avgCos)
+                    self.applyAnchorTransform(
+                        position: avgPos,
+                        yaw: avgYaw,
+                        message: "1초 맞춤 완료 (각도 평균 안정화 적용)"
+                    )
+                }
+            }
+        }
+
+        // MARK: - 정렬 2: 자동 벽 감지 (1회 탭 Raycast)
+        private func detectAndSnapVerticalWall(in arView: ARSCNView) {
+            guard let frame = arView.session.currentFrame else { return }
+            let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
+            let camT = frame.camera.transform
+            let camPos = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
+
+            let queryExisting = arView.raycastQuery(from: center, allowing: .existingPlaneGeometry, alignment: .vertical)
+            let queryEstimated = arView.raycastQuery(from: center, allowing: .estimatedPlane, alignment: .vertical)
+
+            let hit = queryExisting.flatMap { arView.session.raycast($0).first }
+                ?? queryEstimated.flatMap { arView.session.raycast($0).first }
+
+            guard let result = hit else {
+                DispatchQueue.main.async {
+                    self.settings.statusMessage = "벽 감지 실패: 벽을 좌우로 살짝 비춘 뒤 다시 시도하거나 [두 점 찍기]를 사용하세요."
+                }
+                return
+            }
+
+            let hitT = result.worldTransform
+            let hitPos = SIMD3<Float>(hitT.columns.3.x, camPos.y, hitT.columns.3.z)
+
+            // 수직 평면의 법선 벡터(Y축)를 수평면(XZ)에 투영하고 카메라 방향을 향하도록 정렬
+            var nx = hitT.columns.1.x
+            var nz = hitT.columns.1.z
+            let len = hypot(nx, nz)
+            if len < 0.1 {
+                // fallback: 카메라 반대 방향
+                nx = camPos.x - hitPos.x
+                nz = camPos.z - hitPos.z
+            }
+            let toCamX = camPos.x - hitPos.x
+            let toCamZ = camPos.z - hitPos.z
+            if (nx * toCamX + nz * toCamZ) < 0 {
+                nx = -nx
+                nz = -nz
+            }
+
+            let yaw = atan2(nx, nz)
+            applyAnchorTransform(position: hitPos, yaw: yaw, message: "자동 벽 감지 정렬 완료!")
+        }
+
+        // MARK: - 정렬 3: 두 점 찍기 (좌측 → 우측)
+        private func sampleCenterWorldPoint(in arView: ARSCNView) -> SIMD3<Float>? {
+            let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
+
+            // 1순위: 수직 평면 Raycast
+            if let q = arView.raycastQuery(from: center, allowing: .existingPlaneGeometry, alignment: .vertical),
+               let r = arView.session.raycast(q).first {
+                return SIMD3<Float>(r.worldTransform.columns.3.x, r.worldTransform.columns.3.y, r.worldTransform.columns.3.z)
+            }
+            // 2순위: 추정 수직 평면 Raycast
+            if let q = arView.raycastQuery(from: center, allowing: .estimatedPlane, alignment: .vertical),
+               let r = arView.session.raycast(q).first {
+                return SIMD3<Float>(r.worldTransform.columns.3.x, r.worldTransform.columns.3.y, r.worldTransform.columns.3.z)
+            }
+            // 3순위: 임의 평면 Raycast
+            if let q = arView.raycastQuery(from: center, allowing: .estimatedPlane, alignment: .any),
+               let r = arView.session.raycast(q).first {
+                return SIMD3<Float>(r.worldTransform.columns.3.x, r.worldTransform.columns.3.y, r.worldTransform.columns.3.z)
+            }
+            // 4순위: 화면 중앙 광선에 가장 가까운 3D 특징점(Feature Point)
+            if let frame = arView.session.currentFrame,
+               let points = frame.rawFeaturePoints?.points,
+               !points.isEmpty {
+                let camT = frame.camera.transform
+                let camPos = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
+                let camFwd = simd_normalize(SIMD3<Float>(-camT.columns.2.x, -camT.columns.2.y, -camT.columns.2.z))
+
+                var bestPt: SIMD3<Float>? = nil
+                var bestAngle: Float = 0.08 // 약 4.5도 이내
+                for pt in points {
+                    let v = pt - camPos
+                    let d = simd_length(v)
+                    guard d > 0.6 && d < 25.0 else { continue }
+                    let dir = v / d
+                    let dotVal = simd_dot(dir, camFwd)
+                    let angle = acos(min(max(dotVal, -1.0), 1.0))
+                    if angle < bestAngle {
+                        bestAngle = angle
+                        bestPt = pt
+                    }
+                }
+                return bestPt
+            }
+            return nil
+        }
+
+        private func captureTwoPointStep(in arView: ARSCNView) {
+            guard let frame = arView.session.currentFrame else { return }
+            guard let pt = sampleCenterWorldPoint(in: arView) else {
+                DispatchQueue.main.async {
+                    self.settings.statusMessage = "점 인식 실패: 벽을 1~2초 비춘 뒤 다시 눌러주세요."
+                }
+                return
+            }
+
+            if settings.twoPointStep == 1 {
+                twoPointFirst = pt
+                markerNode1?.removeFromParentNode()
+
+                let sphere = SCNSphere(radius: 0.08)
+                let mat = SCNMaterial()
+                mat.lightingModel = .constant
+                mat.diffuse.contents = UIColor.systemYellow
+                sphere.materials = [mat]
+
+                let node = SCNNode(geometry: sphere)
+                node.position = SCNVector3(pt.x, pt.y, pt.z)
+                arView.scene.rootNode.addChildNode(node)
+                markerNode1 = node
+
+                DispatchQueue.main.async {
+                    self.settings.twoPointStep = 2
+                    self.settings.statusMessage = "1번 점 저장됨! 이제 우측 지점을 찍으세요."
+                }
+            } else if settings.twoPointStep == 2, let p1 = twoPointFirst {
+                let dx = pt.x - p1.x
+                let dz = pt.z - p1.z
+                let dist = hypot(dx, dz)
+
+                guard dist >= 0.4 else {
+                    DispatchQueue.main.async {
+                        self.settings.statusMessage = "두 점이 너무 가깝습니다. 더 넓게 찍어주세요."
+                    }
+                    return
+                }
+
+                let camT = frame.camera.transform
+                let camPos = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
+                let mid = SIMD3<Float>((p1.x + pt.x) * 0.5, camPos.y, (p1.z + pt.z) * 0.5)
+
+                // 두 점(좌→우)을 잇는 직선의 수직 법선 (항상 카메라 방향을 향하도록 자동 보정)
+                var nx = -dz
+                var nz = dx
+                let toCamX = camPos.x - mid.x
+                let toCamZ = camPos.z - mid.z
+                if (nx * toCamX + nz * toCamZ) < 0 {
+                    nx = -nx
+                    nz = -nz
+                }
+                let yaw = atan2(nx, nz)
+
+                markerNode1?.removeFromParentNode()
+                markerNode1 = nil
+                twoPointFirst = nil
+
+                DispatchQueue.main.async {
+                    self.settings.twoPointStep = 0
+                }
+                applyAnchorTransform(
+                    position: mid,
+                    yaw: yaw,
+                    message: String(format: "두 점 정렬 완료! (두 점 간격 %.1fm)", dist)
+                )
+            }
+        }
+
+        private func cancelTwoPointMode() {
+            markerNode1?.removeFromParentNode()
+            markerNode1 = nil
+            twoPointFirst = nil
+            DispatchQueue.main.async {
+                self.settings.twoPointStep = 0
+                self.settings.statusMessage = "두 점 찍기 취소됨"
+            }
+        }
+
+        private func resetAnchor(in arView: ARSCNView) {
+            guard let frame = arView.session.currentFrame else {
+                applyAnchorTransform(position: SIMD3<Float>(0, 0, -6.0), yaw: 0, message: "정면 위치 기본값으로 초기화됨")
+                return
+            }
+            let t = frame.camera.transform
+            let camPos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+            let forward = SIMD3<Float>(-t.columns.2.x, 0, -t.columns.2.z)
+            let len = max(hypot(forward.x, forward.z), 0.001)
+            let dirX = forward.x / len
+            let dirZ = forward.z / len
+            let yaw = atan2(-dirX, -dirZ)
+
+            applyAnchorTransform(
+                position: SIMD3<Float>(camPos.x + dirX * 6.0, camPos.y, camPos.z + dirZ * 6.0),
+                yaw: yaw,
+                message: "정면 위치 기본값으로 초기화됨"
+            )
         }
 
         private func toggleRecording(in arView: ARSCNView) {
@@ -956,53 +1409,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             syncTexture(to: extWallMaterial, settings: s)
         }
 
-        private func snapToFrontWall(in arView: ARSCNView) {
-            guard let frame = arView.session.currentFrame else { return }
-            let t = frame.camera.transform
-            let camPos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
-            let forward = SIMD3<Float>(-t.columns.2.x, 0, -t.columns.2.z)
-            let yaw = atan2(-forward.x, -forward.z)
-
-            anchorNode.position = SCNVector3(camPos.x, camPos.y, camPos.z)
-            anchorNode.eulerAngles = SCNVector3(0, yaw, 0)
-            extAnchorNode.position = anchorNode.position
-            extAnchorNode.eulerAngles = anchorNode.eulerAngles
-
-            DispatchQueue.main.async {
-                self.settings.depthOffset = 0.0
-                self.settings.yawOffset = 0.0
-                self.settings.statusMessage = "정면 벽면 고정 완료! 뒤로 물러나 확인하세요."
-            }
-        }
-
-        private func resetAnchor(in arView: ARSCNView) {
-            guard let frame = arView.session.currentFrame else {
-                anchorNode.position = SCNVector3(0, 0, -6.0)
-                anchorNode.eulerAngles = SCNVector3(0, 0, 0)
-                extAnchorNode.position = anchorNode.position
-                extAnchorNode.eulerAngles = anchorNode.eulerAngles
-                return
-            }
-            let t = frame.camera.transform
-            let camPos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
-            let forward = SIMD3<Float>(-t.columns.2.x, 0, -t.columns.2.z)
-            let len = max(hypot(forward.x, forward.z), 0.001)
-            let dirX = forward.x / len
-            let dirZ = forward.z / len
-            let yaw = atan2(-dirX, -dirZ)
-
-            anchorNode.position = SCNVector3(camPos.x + dirX * 6.0, camPos.y, camPos.z + dirZ * 6.0)
-            anchorNode.eulerAngles = SCNVector3(0, yaw, 0)
-            extAnchorNode.position = anchorNode.position
-            extAnchorNode.eulerAngles = anchorNode.eulerAngles
-
-            DispatchQueue.main.async {
-                self.settings.depthOffset = 0.0
-                self.settings.yawOffset = 0.0
-                self.settings.statusMessage = "정면 위치 기본값으로 초기화됨"
-            }
-        }
-
         private func updateMaterialUniforms(settings s: StudioXRSettings) {
             let scaleU = 1.0 / max(s.imageScaleX, 0.2)
             let offsetU = (1.0 - scaleU) * 0.5 - s.imageOffsetX
@@ -1029,13 +1435,17 @@ struct ARStudioViewContainer: UIViewRepresentable {
             extWallNode.geometry = extGeom
         }
 
-        // 도면 비율(좌연장6 + 좌16 - 곡선9 - 정면14 - 곡선9 - 우33 + 우꺾임9) 1:1 3D 메쉬 생성
-        private func rebuildGeometryIfNeeded(settings s: StudioXRSettings) {
-            let key = String(format: "%.3f_%.2f_%.2f", s.panelWidth, s.ceilingHeight, s.domeCurve)
-            guard key != lastGeomKey else { return }
-            lastGeomKey = key
+        // MARK: - 301st / 303st 스튜디오별 3D 메쉬 생성
+        private struct PathPt {
+            let x: Float
+            let z: Float
+            let nx: Float
+            let nz: Float
+            let dist: Float
+        }
 
-            let w = s.panelWidth
+        private func buildStudio301Path(w: Float) -> (path: [PathPt], mainTotalLen: Float) {
+            // 301st: 좌연장6 + 좌16 - 곡선9 - 정면14 - 곡선9 - 우33 + 우꺾임9
             let leftExtLen: Float = 6.0 * w
             let leftLen: Float = 16.0 * w
             let cornerArcLen: Float = 9.0 * w
@@ -1046,14 +1456,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             let mainTotalLen: Float = leftLen + cornerArcLen + frontLen + cornerArcLen + rightLen
             let R: Float = cornerArcLen / (.pi * 0.5)
             let halfFront = frontLen * 0.5
-
-            struct PathPt {
-                let x: Float
-                let z: Float
-                let nx: Float
-                let nz: Float
-                let dist: Float
-            }
 
             var path: [PathPt] = []
 
@@ -1119,6 +1521,121 @@ struct ARStudioViewContainer: UIViewRepresentable {
                 path.append(PathPt(x: x, z: R + rightLen, nx: nx, nz: nz, dist: curDist + f * rightReturnLen))
             }
 
+            return (path, mainTotalLen)
+        }
+
+        private func buildStudio303Path(w: Float) -> (path: [PathPt], mainTotalLen: Float) {
+            // 303st (62칸 실측): 좌연장4 + 좌10 - 곡선5 - 정면13 - 곡선5 - 우25 - 우하단곡선4 + 우하단연장4
+            let leftExtLen: Float = 4.0 * w
+            let leftLen: Float = 10.0 * w
+            let topCornerLen: Float = 5.0 * w
+            let frontLen: Float = 13.0 * w
+            let rightLen: Float = 25.0 * w
+            let bottomCornerLen: Float = 4.0 * w
+            let rightExtLen: Float = 4.0 * w
+
+            let mainTotalLen: Float = leftLen + topCornerLen + frontLen + topCornerLen + rightLen + bottomCornerLen
+            let R1: Float = topCornerLen / (.pi * 0.5)
+            let R2: Float = bottomCornerLen / (.pi * 0.5)
+            let halfFront = frontLen * 0.5
+
+            var path: [PathPt] = []
+
+            // 좌측 여유 연장 (검은 틈 방지)
+            let leftExtSteps = 4
+            for i in 0..<leftExtSteps {
+                let f = Float(i) / Float(leftExtSteps)
+                let z = (R1 + leftLen + leftExtLen) - f * leftExtLen
+                let d = -leftExtLen + f * leftExtLen
+                path.append(PathPt(x: -halfFront - R1, z: z, nx: 1, nz: 0, dist: d))
+            }
+
+            var curDist: Float = 0.0
+
+            // 1~10: 좌측 평면 (10칸)
+            let leftSteps = 10
+            for i in 0..<leftSteps {
+                let f = Float(i) / Float(leftSteps)
+                let z = (R1 + leftLen) - f * leftLen
+                path.append(PathPt(x: -halfFront - R1, z: z, nx: 1, nz: 0, dist: curDist + f * leftLen))
+            }
+            curDist += leftLen
+
+            // 11~15: 좌상단 곡선 (5칸)
+            let cornerSteps = 14
+            for i in 0..<cornerSteps {
+                let f = Float(i) / Float(cornerSteps)
+                let a = Float.pi + f * (Float.pi * 0.5)
+                let x = -halfFront + R1 * cos(a)
+                let z = R1 + R1 * sin(a)
+                path.append(PathPt(x: x, z: z, nx: -cos(a), nz: -sin(a), dist: curDist + f * topCornerLen))
+            }
+            curDist += topCornerLen
+
+            // 16~28: 정면 평면 (13칸)
+            let frontSteps = 13
+            for i in 0..<frontSteps {
+                let f = Float(i) / Float(frontSteps)
+                let x = -halfFront + f * frontLen
+                path.append(PathPt(x: x, z: 0, nx: 0, nz: 1, dist: curDist + f * frontLen))
+            }
+            curDist += frontLen
+
+            // 29~33: 우상단 곡선 (5칸)
+            for i in 0..<cornerSteps {
+                let f = Float(i) / Float(cornerSteps)
+                let a = -(Float.pi * 0.5) + f * (Float.pi * 0.5)
+                let x = halfFront + R1 * cos(a)
+                let z = R1 + R1 * sin(a)
+                path.append(PathPt(x: x, z: z, nx: -cos(a), nz: -sin(a), dist: curDist + f * topCornerLen))
+            }
+            curDist += topCornerLen
+
+            // 34~58: 우측 평면 (25칸)
+            let rightSteps = 25
+            for i in 0..<rightSteps {
+                let f = Float(i) / Float(rightSteps)
+                let z = R1 + f * rightLen
+                path.append(PathPt(x: halfFront + R1, z: z, nx: -1, nz: 0, dist: curDist + f * rightLen))
+            }
+            curDist += rightLen
+
+            // 59~62: 우하단 곡선 (4칸, 안쪽으로 90도 회전)
+            let bottomCornerSteps = 12
+            let cx2 = halfFront + R1 - R2
+            let cz2 = R1 + rightLen
+            for i in 0..<bottomCornerSteps {
+                let f = Float(i) / Float(bottomCornerSteps)
+                let a = f * (Float.pi * 0.5)
+                let x = cx2 + R2 * cos(a)
+                let z = cz2 + R2 * sin(a)
+                path.append(PathPt(x: x, z: z, nx: -cos(a), nz: -sin(a), dist: curDist + f * bottomCornerLen))
+            }
+            curDist += bottomCornerLen
+
+            // 우하단 여유 연장 (4칸)
+            let rightExtSteps = 4
+            for i in 0...rightExtSteps {
+                let f = Float(i) / Float(rightExtSteps)
+                let x = cx2 - f * rightExtLen
+                let z = cz2 + R2
+                path.append(PathPt(x: x, z: z, nx: 0, nz: -1, dist: curDist + f * rightExtLen))
+            }
+
+            return (path, mainTotalLen)
+        }
+
+        private func rebuildGeometryIfNeeded(settings s: StudioXRSettings) {
+            let key = String(format: "%@_%.3f_%.2f_%.2f", s.selectedStudio.rawValue, s.panelWidth, s.ceilingHeight, s.domeCurve)
+            guard key != lastGeomKey else { return }
+            lastGeomKey = key
+
+            let built = (s.selectedStudio == .studio301)
+                ? buildStudio301Path(w: s.panelWidth)
+                : buildStudio303Path(w: s.panelWidth)
+            let path = built.path
+            let mainTotalLen = built.mainTotalLen
+
             let rows = 16
             let cols = path.count - 1
             var vertices: [SCNVector3] = []
@@ -1181,40 +1698,189 @@ struct ARStudioViewContainer: UIViewRepresentable {
             guideNode.geometry = lineGeom
         }
 
-        // MARK: - 내장 프리셋 이미지 생성기 (2048x1024)
+        // MARK: - 자연스러운 프랙탈 노이즈(fBM) 기반 하늘/구름 프리셋 생성기
+        private func hash2D(_ x: Int, _ y: Int, _ seed: UInt32) -> Float {
+            var h = UInt32(bitPattern: Int32(x)) &* 374761393
+            h = h &+ UInt32(bitPattern: Int32(y)) &* 668265263
+            h = h ^ seed
+            h = (h ^ (h >> 13)) &* 1274126177
+            h = h ^ (h >> 16)
+            return Float(h & 0x00FFFFFF) / Float(0x00FFFFFF)
+        }
+
+        private func tileableValueNoise(x: Float, y: Float, periodX: Int, seed: UInt32) -> Float {
+            let xi = Int(floor(x))
+            let yi = Int(floor(y))
+            let fx = x - floor(x)
+            let fy = y - floor(y)
+            let u = fx * fx * (3.0 - 2.0 * fx)
+            let v = fy * fy * (3.0 - 2.0 * fy)
+
+            let x0 = ((xi % periodX) + periodX) % periodX
+            let x1 = (x0 + 1) % periodX
+            let y0 = yi
+            let y1 = yi + 1
+
+            let n00 = hash2D(x0, y0, seed)
+            let n10 = hash2D(x1, y0, seed)
+            let n01 = hash2D(x0, y1, seed)
+            let n11 = hash2D(x1, y1, seed)
+
+            let nx0 = n00 + (n10 - n00) * u
+            let nx1 = n01 + (n11 - n01) * u
+            return nx0 + (nx1 - nx0) * v
+        }
+
+        private func fbmCloud(u: Float, v: Float, baseFreqX: Int, baseFreqY: Float, seed: UInt32) -> Float {
+            var total: Float = 0.0
+            var amp: Float = 0.5
+            var freqMult: Int = 1
+            var norm: Float = 0.0
+
+            for oct in 0..<5 {
+                let px = baseFreqX * freqMult
+                let x = u * Float(px)
+                let y = v * baseFreqY * Float(freqMult)
+                total += tileableValueNoise(x: x, y: y, periodX: px, seed: seed &+ UInt32(oct * 1013)) * amp
+                norm += amp
+                amp *= 0.5
+                freqMult *= 2
+            }
+            return total / norm
+        }
+
+        private func makeFractalSkyImage(isSunset: Bool) -> UIImage {
+            let width = 768
+            let height = 384
+            var pixels = [UInt8](repeating: 255, count: width * height * 4)
+
+            func lerp(_ a: Float, _ b: Float, _ t: Float) -> Float {
+                a + (b - a) * min(max(t, 0.0), 1.0)
+            }
+            func smoothstep(_ e0: Float, _ e1: Float, _ x: Float) -> Float {
+                let t = min(max((x - e0) / (e1 - e0), 0.0), 1.0)
+                return t * t * (3.0 - 2.0 * t)
+            }
+
+            let seed: UInt32 = isSunset ? 98765 : 13579
+
+            for y in 0..<height {
+                let v = Float(y) / Float(height - 1) // 0: 천정(위), 1: 지평선(아래)
+
+                // 기본 하늘 그라데이션
+                let skyR: Float
+                let skyG: Float
+                let skyB: Float
+
+                if isSunset {
+                    if v < 0.45 {
+                        let t = v / 0.45
+                        skyR = lerp(0.16, 0.48, t)
+                        skyG = lerp(0.20, 0.34, t)
+                        skyB = lerp(0.42, 0.52, t)
+                    } else if v < 0.78 {
+                        let t = (v - 0.45) / 0.33
+                        skyR = lerp(0.48, 0.92, t)
+                        skyG = lerp(0.34, 0.52, t)
+                        skyB = lerp(0.52, 0.38, t)
+                    } else {
+                        let t = (v - 0.78) / 0.22
+                        skyR = lerp(0.92, 0.99, t)
+                        skyG = lerp(0.52, 0.76, t)
+                        skyB = lerp(0.38, 0.50, t)
+                    }
+                } else {
+                    if v < 0.55 {
+                        let t = v / 0.55
+                        skyR = lerp(0.18, 0.42, t)
+                        skyG = lerp(0.46, 0.68, t)
+                        skyB = lerp(0.84, 0.94, t)
+                    } else {
+                        let t = (v - 0.55) / 0.45
+                        skyR = lerp(0.42, 0.76, t)
+                        skyG = lerp(0.68, 0.87, t)
+                        skyB = lerp(0.94, 0.98, t)
+                    }
+                }
+
+                // 상단(v~0)과 하단 경계(v~1)에서 구름이 자연스럽게 옅어지도록 마스크 적용
+                let bandMask = smoothstep(0.05, 0.28, v) * (1.0 - smoothstep(0.82, 0.99, v))
+
+                for x in 0..<width {
+                    let u = Float(x) / Float(width)
+
+                    // 2층 구름 노이즈 + 미세 디테일 왜곡 (원형 자국 전혀 없음)
+                    let warp = fbmCloud(u: u + 0.17, v: v * 0.9, baseFreqX: 4, baseFreqY: 2.5, seed: seed &+ 77)
+                    let baseNoise = fbmCloud(u: u + (warp - 0.5) * 0.06, v: v + (warp - 0.5) * 0.05, baseFreqX: 6, baseFreqY: 4.0, seed: seed)
+                    let wispNoise = fbmCloud(u: u * 1.0, v: v * 1.2 + 0.31, baseFreqX: 12, baseFreqY: 7.0, seed: seed &+ 333)
+
+                    let combined = baseNoise * 0.72 + wispNoise * 0.28
+                    let density = smoothstep(0.46, 0.76, combined) * bandMask
+
+                    // 구름 음영(위쪽은 밝고 아래쪽은 살짝 입체감 있게)
+                    let shadeNoise = fbmCloud(u: u, v: max(v - 0.02, 0.0), baseFreqX: 6, baseFreqY: 4.0, seed: seed)
+                    let lit = smoothstep(0.42, 0.72, shadeNoise)
+
+                    let cloudR: Float
+                    let cloudG: Float
+                    let cloudB: Float
+                    if isSunset {
+                        cloudR = lerp(0.55, 1.00, lit)
+                        cloudG = lerp(0.36, 0.82, lit)
+                        cloudB = lerp(0.44, 0.66, lit)
+                    } else {
+                        cloudR = lerp(0.84, 1.00, lit)
+                        cloudG = lerp(0.89, 1.00, lit)
+                        cloudB = lerp(0.95, 1.00, lit)
+                    }
+
+                    let outR = lerp(skyR, cloudR, density * 0.88)
+                    let outG = lerp(skyG, cloudG, density * 0.88)
+                    let outB = lerp(skyB, cloudB, density * 0.88)
+
+                    let idx = (y * width + x) * 4
+                    pixels[idx]     = UInt8(min(max(outR * 255.0, 0), 255))
+                    pixels[idx + 1] = UInt8(min(max(outG * 255.0, 0), 255))
+                    pixels[idx + 2] = UInt8(min(max(outB * 255.0, 0), 255))
+                    pixels[idx + 3] = 255
+                }
+            }
+
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+            guard let provider = CGDataProvider(data: Data(pixels) as CFData),
+                  let cgImage = CGImage(
+                    width: width,
+                    height: height,
+                    bitsPerComponent: 8,
+                    bitsPerPixel: 32,
+                    bytesPerRow: width * 4,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo,
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: true,
+                    intent: .defaultIntent
+                  ) else {
+                return UIImage()
+            }
+            return UIImage(cgImage: cgImage)
+        }
+
         private func makePresetImage(_ preset: BackgroundPreset) -> UIImage {
             if let cached = presetImageCache[preset] { return cached }
 
-            let size = CGSize(width: 2048, height: 1024)
-            let img = UIGraphicsImageRenderer(size: size).image { ctx in
-                let cg = ctx.cgContext
-                let space = CGColorSpaceCreateDeviceRGB()
-
-                switch preset {
-                case .cloudySky, .custom:
-                    let colors = [
-                        UIColor(red: 0.16, green: 0.48, blue: 0.86, alpha: 1).cgColor,
-                        UIColor(red: 0.45, green: 0.72, blue: 0.95, alpha: 1).cgColor,
-                        UIColor(red: 0.78, green: 0.89, blue: 0.98, alpha: 1).cgColor
-                    ] as CFArray
-                    if let grad = CGGradient(colorsSpace: space, colors: colors, locations: [0.0, 0.55, 1.0]) {
-                        cg.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
-                    }
-                    drawClouds(in: cg, size: size, tint: UIColor.white, count: 42)
-
-                case .sunsetSky:
-                    let colors = [
-                        UIColor(red: 0.14, green: 0.18, blue: 0.42, alpha: 1).cgColor,
-                        UIColor(red: 0.62, green: 0.34, blue: 0.48, alpha: 1).cgColor,
-                        UIColor(red: 0.95, green: 0.54, blue: 0.30, alpha: 1).cgColor,
-                        UIColor(red: 0.99, green: 0.78, blue: 0.46, alpha: 1).cgColor
-                    ] as CFArray
-                    if let grad = CGGradient(colorsSpace: space, colors: colors, locations: [0.0, 0.4, 0.75, 1.0]) {
-                        cg.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
-                    }
-                    drawClouds(in: cg, size: size, tint: UIColor(red: 1.0, green: 0.86, blue: 0.72, alpha: 1), count: 36)
-
-                case .nightSky:
+            let img: UIImage
+            switch preset {
+            case .cloudySky, .custom:
+                img = makeFractalSkyImage(isSunset: false)
+            case .sunsetSky:
+                img = makeFractalSkyImage(isSunset: true)
+            case .nightSky:
+                let size = CGSize(width: 1024, height: 512)
+                img = UIGraphicsImageRenderer(size: size).image { ctx in
+                    let cg = ctx.cgContext
+                    let space = CGColorSpaceCreateDeviceRGB()
                     let colors = [
                         UIColor(red: 0.02, green: 0.03, blue: 0.09, alpha: 1).cgColor,
                         UIColor(red: 0.05, green: 0.09, blue: 0.20, alpha: 1).cgColor,
@@ -1223,29 +1889,25 @@ struct ARStudioViewContainer: UIViewRepresentable {
                     if let grad = CGGradient(colorsSpace: space, colors: colors, locations: [0.0, 0.6, 1.0]) {
                         cg.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
                     }
-                    for i in 0..<18 {
-                        let x = CGFloat(i) * (size.width / 18.0) + 60
-                        let y = size.height * 0.35 + sin(CGFloat(i) * 0.5) * 120
-                        let glowColors = [UIColor(red: 0.35, green: 0.50, blue: 0.85, alpha: 0.10).cgColor, UIColor.clear.cgColor] as CFArray
-                        if let g = CGGradient(colorsSpace: space, colors: glowColors, locations: [0, 1]) {
-                            cg.drawRadialGradient(g, startCenter: CGPoint(x: x, y: y), startRadius: 10, endCenter: CGPoint(x: x, y: y), endRadius: 220, options: [])
-                        }
-                    }
                     var seed: UInt64 = 424242
                     func nextRand() -> CGFloat {
                         seed = (seed &* 6364136223846793005 &+ 1)
                         return CGFloat((seed >> 33) & 0xFFFF) / 65535.0
                     }
-                    for _ in 0..<320 {
+                    for _ in 0..<260 {
                         let x = nextRand() * size.width
                         let y = nextRand() * size.height * 0.85
-                        let r = 1.0 + nextRand() * 2.8
+                        let r = 0.8 + nextRand() * 2.0
                         let alpha = 0.35 + nextRand() * 0.65
                         UIColor.white.withAlphaComponent(alpha).setFill()
                         cg.fillEllipse(in: CGRect(x: x, y: y, width: r, height: r))
                     }
-
-                case .studioCeiling:
+                }
+            case .studioCeiling:
+                let size = CGSize(width: 1024, height: 512)
+                img = UIGraphicsImageRenderer(size: size).image { ctx in
+                    let cg = ctx.cgContext
+                    let space = CGColorSpaceCreateDeviceRGB()
                     let colors = [
                         UIColor(red: 0.52, green: 0.44, blue: 0.36, alpha: 1).cgColor,
                         UIColor(red: 0.68, green: 0.58, blue: 0.48, alpha: 1).cgColor,
@@ -1261,7 +1923,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
                             UIColor.clear.cgColor
                         ] as CFArray
                         if let g = CGGradient(colorsSpace: space, colors: stripColors, locations: [0.0, 0.5, 1.0]) {
-                            cg.drawLinearGradient(g, start: CGPoint(x: 0, y: lineY - 22), end: CGPoint(x: 0, y: lineY + 22), options: [])
+                            cg.drawLinearGradient(g, start: CGPoint(x: 0, y: lineY - 14), end: CGPoint(x: 0, y: lineY + 14), options: [])
                         }
                     }
                 }
@@ -1269,33 +1931,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             presetImageCache[preset] = img
             return img
-        }
-
-        private func drawClouds(in cg: CGContext, size: CGSize, tint: UIColor, count: Int) {
-            let space = CGColorSpaceCreateDeviceRGB()
-            var seed: UInt64 = 1234567
-            func nextRand() -> CGFloat {
-                seed = (seed &* 6364136223846793005 &+ 1)
-                return CGFloat((seed >> 33) & 0xFFFF) / 65535.0
-            }
-
-            for _ in 0..<count {
-                let cx = nextRand() * size.width
-                let cy = size.height * (0.18 + nextRand() * 0.58)
-                let baseR = 90.0 + nextRand() * 140.0
-                for p in 0..<5 {
-                    let ox = cx + (CGFloat(p) - 2.0) * baseR * 0.55 + (nextRand() - 0.5) * 40
-                    let oy = cy + (nextRand() - 0.5) * baseR * 0.35
-                    let r = baseR * (0.65 + nextRand() * 0.45)
-                    let colors = [
-                        tint.withAlphaComponent(0.32).cgColor,
-                        tint.withAlphaComponent(0.0).cgColor
-                    ] as CFArray
-                    if let g = CGGradient(colorsSpace: space, colors: colors, locations: [0, 1]) {
-                        cg.drawRadialGradient(g, startCenter: CGPoint(x: ox, y: oy), startRadius: r * 0.1, endCenter: CGPoint(x: ox, y: oy), endRadius: r, options: [])
-                    }
-                }
-            }
         }
     }
 }
