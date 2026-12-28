@@ -3,29 +3,60 @@ import ARKit
 import SceneKit
 import PhotosUI
 
-// MARK: - XR 설정 모델 (ㄷ자 스튜디오 전용 + 설정 저장)
+// MARK: - 내장 배경 프리셋
+enum BackgroundPreset: String, CaseIterable, Identifiable {
+    case custom = "내 사진"
+    case cloudySky = "맑은 구름"
+    case sunsetSky = "노을 하늘"
+    case nightSky = "별밤 하늘"
+    case studioCeiling = "간접 천장"
+
+    var id: String { rawValue }
+}
+
+// MARK: - XR 설정 모델 (301st ㄷ자 실측 + 우측 4.5m 꺾임 + 좌측 3m 연장)
 class StudioXRSettings: ObservableObject {
-    // ㄷ자 실측 비율 설정 (좌16 - 곡선9 - 정면14 - 곡선9 - 우33)
-    @Published var panelWidth: Float = 0.50     // 1칸 가로 폭 (m)
-    @Published var posY: Float = 1.50           // 맞춤 위치 기준 상단 경계 높이 (m)
-    @Published var ceilingHeight: Float = 6.5   // 확장 천장 높이 (m)
-    @Published var depthOffset: Float = 0.0     // 앞뒤 미세 이동 (m)
-    @Published var yawOffset: Float = 0.0       // 좌우 미세 회전 (도)
-    @Published var domeCurve: Float = 0.0       // 상단 돔 굽힘 (2D 확장 이미지는 0.0 권장)
+    // 기본값 상수
+    static let defaultPanelWidth: Float = 0.50
+    static let defaultPosY: Float = 1.50
+    static let defaultCeilingHeight: Float = 6.5
+    static let defaultDepthOffset: Float = 0.0
+    static let defaultYawOffset: Float = 0.0
+    static let defaultDomeCurve: Float = 0.0
+    static let defaultImageOffsetX: Float = 0.0
+    static let defaultImageScaleX: Float = 1.0
+    static let defaultCropBottom: Float = 0.22
+    static let defaultFeather: Float = 0.08
+    static let defaultBrightness: Float = 1.0
+    static let defaultWarmth: Float = 0.0
+    static let defaultZoomScale: CGFloat = 1.0
 
-    // 경계선 및 색감
-    @Published var cropBottom: Float = 0.22     // 하단 자르기 (0~0.7)
-    @Published var feather: Float = 0.08        // 하단 경계 페더링 (0~0.4)
-    @Published var brightness: Float = 1.0      // 밝기 (0.3~2.0)
-    @Published var warmth: Float = 0.0          // 색온도 (-1.0~1.0)
+    // ㄷ자 실측 비율 설정 (좌연장6 + 좌16 - 곡선9 - 정면14 - 곡선9 - 우33 + 우꺾임9)
+    @Published var panelWidth: Float = defaultPanelWidth
+    @Published var posY: Float = defaultPosY
+    @Published var ceilingHeight: Float = defaultCeilingHeight
+    @Published var depthOffset: Float = defaultDepthOffset
+    @Published var yawOffset: Float = defaultYawOffset
+    @Published var domeCurve: Float = defaultDomeCurve
 
-    // 카메라 및 가이드
-    @Published var zoomScale: CGFloat = 1.0     // 1.0x ~ 2.0x
-    @Published var showGuideLine: Bool = true   // 하단 맞춤용 초록 가이드선
+    // 이미지 정렬(기둥 맞춤) & 경계/색감
+    @Published var imageOffsetX: Float = defaultImageOffsetX
+    @Published var imageScaleX: Float = defaultImageScaleX
+    @Published var cropBottom: Float = defaultCropBottom
+    @Published var feather: Float = defaultFeather
+    @Published var brightness: Float = defaultBrightness
+    @Published var warmth: Float = defaultWarmth
 
-    // 상태 및 트리거
+    // 카메라, 가이드 및 클린 피드
+    @Published var zoomScale: CGFloat = defaultZoomScale
+    @Published var showGuideLine: Bool = true
+    @Published var showControls: Bool = true
+
+    // 배경 프리셋 및 커스텀 이미지
+    @Published var backgroundPreset: BackgroundPreset = .custom
     @Published var customImage: UIImage? = nil
     @Published var snapFrontTrigger: Int = 0
+    @Published var resetAnchorTrigger: Int = 0
     @Published var statusMessage: String = ""
 
     init() {
@@ -37,12 +68,14 @@ class StudioXRSettings: ObservableObject {
         d.set(panelWidth, forKey: "sxr_panelWidth")
         d.set(posY, forKey: "sxr_posY")
         d.set(ceilingHeight, forKey: "sxr_ceilingHeight")
+        d.set(imageOffsetX, forKey: "sxr_imageOffsetX")
+        d.set(imageScaleX, forKey: "sxr_imageScaleX")
         d.set(cropBottom, forKey: "sxr_cropBottom")
         d.set(feather, forKey: "sxr_feather")
         d.set(brightness, forKey: "sxr_brightness")
         d.set(warmth, forKey: "sxr_warmth")
         d.set(domeCurve, forKey: "sxr_domeCurve")
-        statusMessage = "현재 스튜디오 치수 저장 완료"
+        statusMessage = "현재 스튜디오 치수/정렬 저장 완료"
     }
 
     func loadPreset() {
@@ -57,6 +90,10 @@ class StudioXRSettings: ObservableObject {
             warmth = d.float(forKey: "sxr_warmth")
             domeCurve = d.float(forKey: "sxr_domeCurve")
         }
+        if d.object(forKey: "sxr_imageScaleX") != nil {
+            imageOffsetX = d.float(forKey: "sxr_imageOffsetX")
+            imageScaleX = d.float(forKey: "sxr_imageScaleX")
+        }
     }
 }
 
@@ -64,7 +101,6 @@ class StudioXRSettings: ObservableObject {
 struct ContentView: View {
     @StateObject private var settings = StudioXRSettings()
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
-    @State private var showControls: Bool = true
     @State private var activeTab: Int = 0
 
     var body: some View {
@@ -76,40 +112,72 @@ struct ContentView: View {
                 .ignoresSafeArea()
                 .onTapGesture(count: 2) {
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        showControls.toggle()
+                        settings.showControls.toggle()
                     }
                 }
 
             // 2. 컨트롤 오버레이 (클린 피드 시 완전 숨김)
-            if showControls {
+            if settings.showControls {
                 HStack {
-                    // 왼쪽 상단: 빠른 액션 버튼
-                    VStack(alignment: .leading, spacing: 10) {
+                    // 왼쪽 상단: 빠른 액션 & 배경 프리셋
+                    VStack(alignment: .leading, spacing: 8) {
                         PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
                             Label("배경 이미지 불러오기", systemImage: "photo.on.rectangle.angled")
                                 .font(.caption.bold())
+                                .foregroundColor(.white)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
                                 .background(.ultraThinMaterial)
                                 .cornerRadius(8)
                         }
 
-                        Button {
-                            settings.snapFrontTrigger += 1
-                        } label: {
-                            Label("정면 중앙(32~33번) 1초 맞춤", systemImage: "scope")
-                                .font(.caption.bold())
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(Color.blue.opacity(0.85))
-                                .foregroundColor(.white)
-                                .cornerRadius(8)
+                        // 내장 배경 프리셋 선택
+                        HStack(spacing: 5) {
+                            ForEach(BackgroundPreset.allCases) { preset in
+                                Button {
+                                    settings.backgroundPreset = preset
+                                } label: {
+                                    Text(preset.rawValue)
+                                        .font(.system(size: 10, weight: .bold))
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 6)
+                                        .background(settings.backgroundPreset == preset ? Color.cyan.opacity(0.85) : Color.black.opacity(0.55))
+                                        .foregroundColor(settings.backgroundPreset == preset ? .black : .white)
+                                        .cornerRadius(6)
+                                }
+                            }
+                        }
+
+                        // 정면 1초 맞춤 + 위치 초기화 버튼
+                        HStack(spacing: 6) {
+                            Button {
+                                settings.snapFrontTrigger += 1
+                            } label: {
+                                Label("정면 중앙(32~33번) 1초 맞춤", systemImage: "scope")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                                    .background(Color.blue.opacity(0.85))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(8)
+                            }
+
+                            Button {
+                                settings.resetAnchorTrigger += 1
+                            } label: {
+                                Image(systemName: "arrow.counterclockwise")
+                                    .font(.caption.bold())
+                                    .padding(8)
+                                    .background(Color.black.opacity(0.65))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(8)
+                            }
                         }
 
                         Button {
-                            withAnimation { showControls = false }
+                            withAnimation { settings.showControls = false }
                         } label: {
-                            Label("클린 피드 (UI 숨김)", systemImage: "eye.slash")
+                            Label("클린 피드 (UI·가이드 숨김)", systemImage: "eye.slash")
                                 .font(.caption.bold())
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
@@ -144,7 +212,7 @@ struct ContentView: View {
                     VStack(spacing: 10) {
                         Picker("", selection: $activeTab) {
                             Text("ㄷ자 배치").tag(0)
-                            Text("경계/색감").tag(1)
+                            Text("정렬/색감").tag(1)
                             Text("카메라/저장").tag(2)
                         }
                         .pickerStyle(.segmented)
@@ -152,36 +220,50 @@ struct ContentView: View {
                         ScrollView {
                             VStack(spacing: 12) {
                                 if activeTab == 0 {
-                                    SliderRow(title: "1칸 폭 (전체 크기)", value: $settings.panelWidth, range: 0.25...1.00, format: "%.2fm")
-                                    SliderRow(title: "경계 높이(Y)", value: $settings.posY, range: -1.0...4.5, format: "%.2fm")
-                                    SliderRow(title: "확장 천장 높이", value: $settings.ceilingHeight, range: 2.0...12.0, format: "%.1fm")
-                                    SliderRow(title: "앞뒤 미세 이동", value: $settings.depthOffset, range: -2.0...2.0, format: "%.2fm")
-                                    SliderRow(title: "좌우 미세 회전", value: $settings.yawOffset, range: -30...30, format: "%.1f°")
-                                    SliderRow(title: "상단 돔 굽힘", value: $settings.domeCurve, range: 0.0...0.6, format: "%.2f")
+                                    SliderRow(title: "1칸 폭 (전체 크기)", value: $settings.panelWidth, defaultValue: StudioXRSettings.defaultPanelWidth, range: 0.25...1.00, format: "%.2fm")
+                                    SliderRow(title: "경계 높이(Y)", value: $settings.posY, defaultValue: StudioXRSettings.defaultPosY, range: -1.0...4.5, format: "%.2fm")
+                                    SliderRow(title: "확장 천장 높이", value: $settings.ceilingHeight, defaultValue: StudioXRSettings.defaultCeilingHeight, range: 2.0...12.0, format: "%.1fm")
+                                    SliderRow(title: "앞뒤 미세 이동", value: $settings.depthOffset, defaultValue: StudioXRSettings.defaultDepthOffset, range: -2.0...2.0, format: "%.2fm")
+                                    SliderRow(title: "좌우 미세 회전", value: $settings.yawOffset, defaultValue: StudioXRSettings.defaultYawOffset, range: -30...30, format: "%.1f°")
+                                    SliderRow(title: "상단 돔 굽힘", value: $settings.domeCurve, defaultValue: StudioXRSettings.defaultDomeCurve, range: 0.0...0.6, format: "%.2f")
                                 } else if activeTab == 1 {
-                                    SliderRow(title: "하단 자르기", value: $settings.cropBottom, range: 0.0...0.7, format: "%.0f%%", multiplier: 100)
-                                    SliderRow(title: "경계 페더링", value: $settings.feather, range: 0.0...0.4, format: "%.0f%%", multiplier: 100)
-                                    SliderRow(title: "밝기", value: $settings.brightness, range: 0.3...2.0, format: "%.2f")
-                                    SliderRow(title: "색온도", value: $settings.warmth, range: -1.0...1.0, format: "%.2f")
+                                    SliderRow(title: "이미지 좌우 이동", value: $settings.imageOffsetX, defaultValue: StudioXRSettings.defaultImageOffsetX, range: -0.5...0.5, format: "%.2f")
+                                    SliderRow(title: "이미지 가로 폭", value: $settings.imageScaleX, defaultValue: StudioXRSettings.defaultImageScaleX, range: 0.5...2.5, format: "%.2fx")
+                                    SliderRow(title: "하단 자르기", value: $settings.cropBottom, defaultValue: StudioXRSettings.defaultCropBottom, range: 0.0...0.7, format: "%.0f%%", multiplier: 100)
+                                    SliderRow(title: "경계 페더링", value: $settings.feather, defaultValue: StudioXRSettings.defaultFeather, range: 0.0...0.4, format: "%.0f%%", multiplier: 100)
+                                    SliderRow(title: "밝기", value: $settings.brightness, defaultValue: StudioXRSettings.defaultBrightness, range: 0.3...2.0, format: "%.2f")
+                                    SliderRow(title: "색온도", value: $settings.warmth, defaultValue: StudioXRSettings.defaultWarmth, range: -1.0...1.0, format: "%.2f")
                                     Toggle("하단 맞춤 가이드선", isOn: $settings.showGuideLine)
                                         .font(.caption)
                                         .tint(.green)
                                 } else {
                                     VStack(alignment: .leading, spacing: 4) {
-                                        HStack {
+                                        HStack(spacing: 6) {
                                             Text("디지털 줌 (16:9 최대 화각)")
                                                 .font(.caption)
                                             Spacer()
                                             Text(String(format: "%.2fx", settings.zoomScale))
                                                 .font(.caption.monospacedDigit())
+                                                .foregroundColor(.yellow)
+                                            Button {
+                                                settings.zoomScale = StudioXRSettings.defaultZoomScale
+                                            } label: {
+                                                Image(systemName: "arrow.counterclockwise")
+                                                    .font(.system(size: 11, weight: .bold))
+                                                    .foregroundColor(abs(settings.zoomScale - StudioXRSettings.defaultZoomScale) > 0.001 ? .white : .white.opacity(0.3))
+                                                    .padding(4)
+                                                    .background(Color.black.opacity(0.35))
+                                                    .cornerRadius(4)
+                                            }
                                         }
                                         Slider(value: $settings.zoomScale, in: 1.0...2.0)
+                                            .tint(.cyan)
                                     }
 
                                     Button {
                                         settings.savePreset()
                                     } label: {
-                                        Label("현재 치수/색감 저장", systemImage: "square.and.arrow.down.fill")
+                                        Label("현재 치수/정렬 저장", systemImage: "square.and.arrow.down.fill")
                                             .font(.caption.bold())
                                             .frame(maxWidth: .infinity)
                                             .padding(.vertical, 8)
@@ -190,7 +272,7 @@ struct ContentView: View {
                                             .cornerRadius(8)
                                     }
 
-                                    Text("• 정면 벽면(32~33번 사이)에 바짝 다가가 정면을 보고 [정면 중앙 1초 맞춤]을 누르세요.\n• 뒤로 물러나 초록 가이드선이 아이라이트 상단과 좌우 모서리에 맞도록 [1칸 폭]과 [경계 높이]를 조절한 뒤 저장하세요.")
+                                    Text("• 좌측 3.0m 여유 연장 및 우측 끝 4.5m 꺾임 구간이 포함되어 있습니다.\n• 클린 피드 모드에서는 초록색 가이드선이 자동으로 숨겨집니다.")
                                         .font(.caption2)
                                         .foregroundColor(.white.opacity(0.75))
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -200,7 +282,7 @@ struct ContentView: View {
                         }
                     }
                     .padding(12)
-                    .frame(width: 265)
+                    .frame(width: 275)
                     .background(.ultraThinMaterial)
                     .cornerRadius(14)
                     .padding(.trailing, 16)
@@ -215,6 +297,7 @@ struct ContentView: View {
                    let image = UIImage(data: data) {
                     await MainActor.run {
                         settings.customImage = image
+                        settings.backgroundPreset = .custom
                     }
                 }
             }
@@ -225,18 +308,29 @@ struct ContentView: View {
 struct SliderRow: View {
     let title: String
     @Binding var value: Float
+    let defaultValue: Float
     let range: ClosedRange<Float>
     let format: String
     var multiplier: Float = 1.0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            HStack {
+            HStack(spacing: 6) {
                 Text(title).font(.caption)
                 Spacer()
                 Text(String(format: format, value * multiplier))
                     .font(.caption.monospacedDigit())
                     .foregroundColor(.yellow)
+                Button {
+                    value = defaultValue
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(abs(value - defaultValue) > 0.001 ? .white : .white.opacity(0.3))
+                        .padding(4)
+                        .background(Color.black.opacity(0.35))
+                        .cornerRadius(4)
+                }
             }
             Slider(value: $value, in: range)
                 .tint(.cyan)
@@ -279,7 +373,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
         context.coordinator.update(from: settings, in: uiView)
     }
 
-    // MARK: - ㄷ자 라운드 코너 3D 메쉬 엔진
+    // MARK: - 301st ㄷ자 + 좌측 연장 + 우측 4.5m 꺾임 3D 메쉬 엔진
     class Coordinator {
         private var settings: StudioXRSettings
         private let anchorNode = SCNNode()
@@ -288,8 +382,11 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private let wallMaterial = SCNMaterial()
 
         private var lastSnapTrigger: Int = 0
+        private var lastResetAnchorTrigger: Int = 0
+        private var lastPreset: BackgroundPreset? = nil
         private var lastImageId: ObjectIdentifier? = nil
         private var lastGeomKey: String = ""
+        private var presetImageCache: [BackgroundPreset: UIImage] = [:]
 
         init(settings: StudioXRSettings) {
             self.settings = settings
@@ -300,7 +397,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             wallMaterial.isDoubleSided = true
             wallMaterial.blendMode = .alpha
             wallMaterial.writesToDepthBuffer = false
-            wallMaterial.diffuse.contents = makeDefaultPlaceholderImage()
             wallMaterial.diffuse.wrapS = .clamp
             wallMaterial.diffuse.wrapT = .clamp
 
@@ -324,44 +420,57 @@ struct ARStudioViewContainer: UIViewRepresentable {
             """
             wallMaterial.shaderModifiers = [.fragment: fragmentShader]
 
-            // 초기 위치: 카메라 앞 6m
             anchorNode.position = SCNVector3(0, 0, -6.0)
             anchorNode.addChildNode(wallNode)
             anchorNode.addChildNode(guideNode)
             arView.scene.rootNode.addChildNode(anchorNode)
 
+            applyTextureIfNeeded(settings: settings)
             rebuildGeometryIfNeeded(settings: settings)
             updateMaterialUniforms(settings: settings)
         }
 
         func update(from s: StudioXRSettings, in arView: ARSCNView) {
-            // 정면 중앙(32~33번) 1초 맞춤
             if s.snapFrontTrigger != lastSnapTrigger {
                 lastSnapTrigger = s.snapFrontTrigger
                 snapToFrontWall(in: arView)
             }
 
-            // 커스텀 이미지 교체
-            if let img = s.customImage {
-                let id = ObjectIdentifier(img)
-                if id != lastImageId {
-                    lastImageId = id
-                    wallMaterial.diffuse.contents = img
-                }
+            if s.resetAnchorTrigger != lastResetAnchorTrigger {
+                lastResetAnchorTrigger = s.resetAnchorTrigger
+                resetAnchor(in: arView)
             }
 
-            // 미세 위치/회전 적용
+            applyTextureIfNeeded(settings: s)
+
             wallNode.position = SCNVector3(0, s.posY, s.depthOffset)
             wallNode.eulerAngles.y = s.yawOffset * .pi / 180.0
             guideNode.position = wallNode.position
             guideNode.eulerAngles = wallNode.eulerAngles
-            guideNode.isHidden = !s.showGuideLine
+            guideNode.isHidden = !s.showGuideLine || !s.showControls
 
             rebuildGeometryIfNeeded(settings: s)
             updateMaterialUniforms(settings: s)
         }
 
-        // 아이폰이 서 있는 현재 위치와 정면 방향을 32~33번 벽면 중앙(0,0,0)으로 고정
+        private func applyTextureIfNeeded(settings s: StudioXRSettings) {
+            let curId = s.customImage.map { ObjectIdentifier($0) }
+            if s.backgroundPreset == lastPreset && curId == lastImageId {
+                return
+            }
+            lastPreset = s.backgroundPreset
+            lastImageId = curId
+
+            switch s.backgroundPreset {
+            case .custom:
+                wallMaterial.diffuse.wrapS = .clamp
+                wallMaterial.diffuse.contents = s.customImage ?? makePresetImage(.cloudySky)
+            default:
+                wallMaterial.diffuse.wrapS = .repeat
+                wallMaterial.diffuse.contents = makePresetImage(s.backgroundPreset)
+            }
+        }
+
         private func snapToFrontWall(in arView: ARSCNView) {
             guard let frame = arView.session.currentFrame else { return }
             let t = frame.camera.transform
@@ -379,43 +488,87 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
         }
 
+        private func resetAnchor(in arView: ARSCNView) {
+            guard let frame = arView.session.currentFrame else {
+                anchorNode.position = SCNVector3(0, 0, -6.0)
+                anchorNode.eulerAngles = SCNVector3(0, 0, 0)
+                return
+            }
+            let t = frame.camera.transform
+            let camPos = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
+            let forward = SIMD3<Float>(-t.columns.2.x, 0, -t.columns.2.z)
+            let len = max(hypot(forward.x, forward.z), 0.001)
+            let dirX = forward.x / len
+            let dirZ = forward.z / len
+            let yaw = atan2(-dirX, -dirZ)
+
+            anchorNode.position = SCNVector3(camPos.x + dirX * 6.0, camPos.y, camPos.z + dirZ * 6.0)
+            anchorNode.eulerAngles = SCNVector3(0, yaw, 0)
+
+            DispatchQueue.main.async {
+                self.settings.depthOffset = 0.0
+                self.settings.yawOffset = 0.0
+                self.settings.statusMessage = "정면 위치 기본값으로 초기화됨"
+            }
+        }
+
         private func updateMaterialUniforms(settings s: StudioXRSettings) {
+            let scaleU = 1.0 / max(s.imageScaleX, 0.2)
+            let offsetU = (1.0 - scaleU) * 0.5 - s.imageOffsetX
             let scaleV = max(1.0 - s.cropBottom, 0.05)
-            wallMaterial.diffuse.contentsTransform = SCNMatrix4MakeScale(1.0, scaleV, 1.0)
+
+            var mat = SCNMatrix4Identity
+            mat.m11 = scaleU
+            mat.m22 = scaleV
+            mat.m41 = offsetU
+            wallMaterial.diffuse.contentsTransform = mat
+
             wallMaterial.setValue(NSNumber(value: s.cropBottom), forKey: "uCropBottom")
             wallMaterial.setValue(NSNumber(value: s.feather), forKey: "uFeather")
             wallMaterial.setValue(NSNumber(value: s.brightness), forKey: "uBrightness")
             wallMaterial.setValue(NSNumber(value: s.warmth), forKey: "uWarmth")
         }
 
-        // 도면 비율(좌16 - 곡선9 - 정면14 - 곡선9 - 우33) 1:1 ㄷ자 3D 메쉬 생성
+        // 도면 비율(좌연장6 + 좌16 - 곡선9 - 정면14 - 곡선9 - 우33 + 우꺾임9) 1:1 3D 메쉬 생성
         private func rebuildGeometryIfNeeded(settings s: StudioXRSettings) {
             let key = String(format: "%.3f_%.2f_%.2f", s.panelWidth, s.ceilingHeight, s.domeCurve)
             guard key != lastGeomKey else { return }
             lastGeomKey = key
 
             let w = s.panelWidth
-            let leftLen: Float = 16.0 * w
-            let cornerArcLen: Float = 9.0 * w
-            let frontLen: Float = 14.0 * w
-            let rightLen: Float = 33.0 * w
-            let R: Float = cornerArcLen / (.pi * 0.5) // 90도 라운드 코너 반지름
+            let leftExtLen: Float = 6.0 * w      // 좌측 여유 연장 (3.0m)
+            let leftLen: Float = 16.0 * w        // 좌측 평면 (8.0m)
+            let cornerArcLen: Float = 9.0 * w    // 좌/우 라운드 코너 (4.5m)
+            let frontLen: Float = 14.0 * w       // 정면 평면 (7.0m)
+            let rightLen: Float = 33.0 * w       // 우측 평면 (16.5m)
+            let rightReturnLen: Float = 9.0 * w  // 우측 하단 꺾임 (4.5m)
 
+            let mainTotalLen: Float = leftLen + cornerArcLen + frontLen + cornerArcLen + rightLen // 40.5m (UV 0~1 기준)
+            let R: Float = cornerArcLen / (.pi * 0.5)
             let halfFront = frontLen * 0.5
 
-            // 경로 포인트 생성 (위치 x, z 및 안쪽 법선 nx, nz, 누적 길이 dist)
             struct PathPt {
                 let x: Float
                 let z: Float
                 let nx: Float
                 let nz: Float
-                let dist: Float
+                let dist: Float // 메인 40.5m 시작점 기준 거리 (좌측 연장은 음수)
             }
 
             var path: [PathPt] = []
+
+            // 0. 좌측 여유 연장 (3.0m): z = R + leftLen + leftExtLen -> R + leftLen
+            let leftExtSteps = 6
+            for i in 0..<leftExtSteps {
+                let f = Float(i) / Float(leftExtSteps)
+                let z = (R + leftLen + leftExtLen) - f * leftExtLen
+                let d = -leftExtLen + f * leftExtLen
+                path.append(PathPt(x: -halfFront - R, z: z, nx: 1, nz: 0, dist: d))
+            }
+
             var curDist: Float = 0.0
 
-            // 1. 좌측 평면 (1~16번): z = R + leftLen -> R
+            // 1. 좌측 평면 (1~16번, 8.0m)
             let leftSteps = 16
             for i in 0..<leftSteps {
                 let f = Float(i) / Float(leftSteps)
@@ -424,7 +577,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += leftLen
 
-            // 2. 좌측 90도 코너 (17~25번): angle pi -> 1.5*pi
+            // 2. 좌측 90도 라운드 코너 (17~25번, 4.5m)
             let cornerSteps = 18
             for i in 0..<cornerSteps {
                 let f = Float(i) / Float(cornerSteps)
@@ -435,7 +588,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += cornerArcLen
 
-            // 3. 정면 평면 (26~39번): x = -halfFront -> +halfFront, z = 0
+            // 3. 정면 평면 (26~39번, 7.0m)
             let frontSteps = 14
             for i in 0..<frontSteps {
                 let f = Float(i) / Float(frontSteps)
@@ -444,7 +597,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += frontLen
 
-            // 4. 우측 90도 코너 (40~48번): angle -0.5*pi -> 0
+            // 4. 우측 90도 라운드 코너 (40~48번, 4.5m)
             for i in 0..<cornerSteps {
                 let f = Float(i) / Float(cornerSteps)
                 let a = -(Float.pi * 0.5) + f * (Float.pi * 0.5)
@@ -454,16 +607,25 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += cornerArcLen
 
-            // 5. 우측 평면 (49~81번): z = R -> R + rightLen
+            // 5. 우측 평면 (49~81번, 16.5m)
             let rightSteps = 33
-            for i in 0...rightSteps {
+            for i in 0..<rightSteps {
                 let f = Float(i) / Float(rightSteps)
                 let z = R + f * rightLen
                 path.append(PathPt(x: halfFront + R, z: z, nx: -1, nz: 0, dist: curDist + f * rightLen))
             }
-            let totalLen = curDist + rightLen
+            curDist += rightLen
 
-            // 3D 메쉬 버텍스 & UV 생성
+            // 6. 우측 하단 꺾임 (4.5m): x = halfFront + R -> halfFront + R - rightReturnLen, z = R + rightLen
+            let returnSteps = 9
+            for i in 0...returnSteps {
+                let f = Float(i) / Float(returnSteps)
+                let x = (halfFront + R) - f * rightReturnLen
+                let nx: Float = (i == 0) ? -0.707 : 0.0
+                let nz: Float = (i == 0) ? -0.707 : -1.0
+                path.append(PathPt(x: x, z: R + rightLen, nx: nx, nz: nz, dist: curDist + f * rightReturnLen))
+            }
+
             let rows = 16
             let cols = path.count - 1
             var vertices: [SCNVector3] = []
@@ -471,14 +633,14 @@ struct ARStudioViewContainer: UIViewRepresentable {
             var indices: [UInt32] = []
 
             for r in 0...rows {
-                let t = Float(r) / Float(rows) // 0 = 하단 경계, 1 = 천장 상단
+                let t = Float(r) / Float(rows)
                 let inward = s.domeCurve * s.ceilingHeight * 0.55 * (t * t)
                 let curY = s.ceilingHeight * t
 
                 for pt in path {
                     let vx = pt.x + pt.nx * inward
                     let vz = pt.z + pt.nz * inward
-                    let u = pt.dist / totalLen
+                    let u = pt.dist / mainTotalLen
                     vertices.append(SCNVector3(vx, curY, vz))
                     uvs.append(CGPoint(x: CGFloat(u), y: CGFloat(1.0 - t)))
                 }
@@ -505,7 +667,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             geom.materials = [wallMaterial]
             wallNode.geometry = geom
 
-            // 하단 경계선 맞춤용 초록색 ㄷ자 가이드 라인
             var lineVerts: [SCNVector3] = []
             var lineIndices: [UInt32] = []
             for (idx, pt) in path.enumerated() {
@@ -525,26 +686,120 @@ struct ARStudioViewContainer: UIViewRepresentable {
             guideNode.geometry = lineGeom
         }
 
-        private func makeDefaultPlaceholderImage() -> UIImage {
-            let size = CGSize(width: 1024, height: 512)
-            return UIGraphicsImageRenderer(size: size).image { ctx in
-                let colors = [UIColor(red: 0.25, green: 0.55, blue: 0.90, alpha: 1).cgColor,
-                              UIColor(red: 0.78, green: 0.66, blue: 0.52, alpha: 1).cgColor] as CFArray
-                if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0, 1]) {
-                    ctx.cgContext.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
+        // MARK: - 내장 프리셋 이미지 생성기 (2048x1024)
+        private func makePresetImage(_ preset: BackgroundPreset) -> UIImage {
+            if let cached = presetImageCache[preset] { return cached }
+
+            let size = CGSize(width: 2048, height: 1024)
+            let img = UIGraphicsImageRenderer(size: size).image { ctx in
+                let cg = ctx.cgContext
+                let space = CGColorSpaceCreateDeviceRGB()
+
+                switch preset {
+                case .cloudySky, .custom:
+                    let colors = [
+                        UIColor(red: 0.16, green: 0.48, blue: 0.86, alpha: 1).cgColor,
+                        UIColor(red: 0.45, green: 0.72, blue: 0.95, alpha: 1).cgColor,
+                        UIColor(red: 0.78, green: 0.89, blue: 0.98, alpha: 1).cgColor
+                    ] as CFArray
+                    if let grad = CGGradient(colorsSpace: space, colors: colors, locations: [0.0, 0.55, 1.0]) {
+                        cg.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
+                    }
+                    drawClouds(in: cg, size: size, tint: UIColor.white, count: 42)
+
+                case .sunsetSky:
+                    let colors = [
+                        UIColor(red: 0.14, green: 0.18, blue: 0.42, alpha: 1).cgColor,
+                        UIColor(red: 0.62, green: 0.34, blue: 0.48, alpha: 1).cgColor,
+                        UIColor(red: 0.95, green: 0.54, blue: 0.30, alpha: 1).cgColor,
+                        UIColor(red: 0.99, green: 0.78, blue: 0.46, alpha: 1).cgColor
+                    ] as CFArray
+                    if let grad = CGGradient(colorsSpace: space, colors: colors, locations: [0.0, 0.4, 0.75, 1.0]) {
+                        cg.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
+                    }
+                    drawClouds(in: cg, size: size, tint: UIColor(red: 1.0, green: 0.86, blue: 0.72, alpha: 1), count: 36)
+
+                case .nightSky:
+                    let colors = [
+                        UIColor(red: 0.02, green: 0.03, blue: 0.09, alpha: 1).cgColor,
+                        UIColor(red: 0.05, green: 0.09, blue: 0.20, alpha: 1).cgColor,
+                        UIColor(red: 0.09, green: 0.14, blue: 0.28, alpha: 1).cgColor
+                    ] as CFArray
+                    if let grad = CGGradient(colorsSpace: space, colors: colors, locations: [0.0, 0.6, 1.0]) {
+                        cg.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
+                    }
+                    for i in 0..<18 {
+                        let x = CGFloat(i) * (size.width / 18.0) + 60
+                        let y = size.height * 0.35 + sin(CGFloat(i) * 0.5) * 120
+                        let glowColors = [UIColor(red: 0.35, green: 0.50, blue: 0.85, alpha: 0.10).cgColor, UIColor.clear.cgColor] as CFArray
+                        if let g = CGGradient(colorsSpace: space, colors: glowColors, locations: [0, 1]) {
+                            cg.drawRadialGradient(g, startCenter: CGPoint(x: x, y: y), startRadius: 10, endCenter: CGPoint(x: x, y: y), endRadius: 220, options: [])
+                        }
+                    }
+                    var seed: UInt64 = 424242
+                    func nextRand() -> CGFloat {
+                        seed = (seed &* 6364136223846793005 &+ 1)
+                        return CGFloat((seed >> 33) & 0xFFFF) / 65535.0
+                    }
+                    for _ in 0..<320 {
+                        let x = nextRand() * size.width
+                        let y = nextRand() * size.height * 0.85
+                        let r = 1.0 + nextRand() * 2.8
+                        let alpha = 0.35 + nextRand() * 0.65
+                        UIColor.white.withAlphaComponent(alpha).setFill()
+                        cg.fillEllipse(in: CGRect(x: x, y: y, width: r, height: r))
+                    }
+
+                case .studioCeiling:
+                    let colors = [
+                        UIColor(red: 0.52, green: 0.44, blue: 0.36, alpha: 1).cgColor,
+                        UIColor(red: 0.68, green: 0.58, blue: 0.48, alpha: 1).cgColor,
+                        UIColor(red: 0.78, green: 0.68, blue: 0.56, alpha: 1).cgColor
+                    ] as CFArray
+                    if let grad = CGGradient(colorsSpace: space, colors: colors, locations: [0.0, 0.6, 1.0]) {
+                        cg.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
+                    }
+                    for lineY in [size.height * 0.32, size.height * 0.72] {
+                        let stripColors = [
+                            UIColor.clear.cgColor,
+                            UIColor(red: 1.0, green: 0.96, blue: 0.85, alpha: 0.85).cgColor,
+                            UIColor.clear.cgColor
+                        ] as CFArray
+                        if let g = CGGradient(colorsSpace: space, colors: stripColors, locations: [0.0, 0.5, 1.0]) {
+                            cg.drawLinearGradient(g, start: CGPoint(x: 0, y: lineY - 22), end: CGPoint(x: 0, y: lineY + 22), options: [])
+                        }
+                    }
                 }
-                UIColor.white.withAlphaComponent(0.35).setStroke()
-                let path = UIBezierPath()
-                path.lineWidth = 2
-                for x in stride(from: 0, through: size.width, by: 64) {
-                    path.move(to: CGPoint(x: x, y: 0))
-                    path.addLine(to: CGPoint(x: x, y: size.height))
+            }
+
+            presetImageCache[preset] = img
+            return img
+        }
+
+        private func drawClouds(in cg: CGContext, size: CGSize, tint: UIColor, count: Int) {
+            let space = CGColorSpaceCreateDeviceRGB()
+            var seed: UInt64 = 1234567
+            func nextRand() -> CGFloat {
+                seed = (seed &* 6364136223846793005 &+ 1)
+                return CGFloat((seed >> 33) & 0xFFFF) / 65535.0
+            }
+
+            for _ in 0..<count {
+                let cx = nextRand() * size.width
+                let cy = size.height * (0.18 + nextRand() * 0.58)
+                let baseR = 90.0 + nextRand() * 140.0
+                for p in 0..<5 {
+                    let ox = cx + (CGFloat(p) - 2.0) * baseR * 0.55 + (nextRand() - 0.5) * 40
+                    let oy = cy + (nextRand() - 0.5) * baseR * 0.35
+                    let r = baseR * (0.65 + nextRand() * 0.45)
+                    let colors = [
+                        tint.withAlphaComponent(0.32).cgColor,
+                        tint.withAlphaComponent(0.0).cgColor
+                    ] as CFArray
+                    if let g = CGGradient(colorsSpace: space, colors: colors, locations: [0, 1]) {
+                        cg.drawRadialGradient(g, startCenter: CGPoint(x: ox, y: oy), startRadius: r * 0.1, endCenter: CGPoint(x: ox, y: oy), endRadius: r, options: [])
+                    }
                 }
-                for y in stride(from: 0, through: size.height, by: 64) {
-                    path.move(to: CGPoint(x: 0, y: y))
-                    path.addLine(to: CGPoint(x: size.width, y: y))
-                }
-                path.stroke()
             }
         }
     }
