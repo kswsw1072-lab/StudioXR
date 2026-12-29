@@ -5,6 +5,9 @@ import SceneKit
 import PhotosUI
 import AVFoundation
 import Photos
+import Metal
+import MetalKit
+import CoreVideo
 
 // MARK: - 스튜디오 선택 (301st / 303st)
 enum StudioType: String, CaseIterable, Identifiable {
@@ -32,7 +35,7 @@ enum BackgroundPreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - XR 설정 모델 (301st/303st 개별 저장 + 정렬 3종 + HDMI 클린 피드 + 자체 녹화)
+// MARK: - XR 설정 모델 (301st/303st 개별 저장 + 정렬 3종 + HDMI 무손실 Metal 직출력 + 자체 녹화)
 class StudioXRSettings: ObservableObject {
     // 기본값 상수 (301st, 303st 모두 1칸 = 0.50m)
     static let defaultPanelWidth: Float = 0.50
@@ -146,7 +149,6 @@ class StudioXRSettings: ObservableObject {
             warmth = d.float(forKey: key("warmth", for: studio))
             domeCurve = d.float(forKey: key("domeCurve", for: studio))
         } else if studio == .studio301 && d.object(forKey: "sxr_panelWidth") != nil {
-            // 기존 301st 저장값 호환 불러오기
             panelWidth = d.float(forKey: "sxr_panelWidth")
             posY = d.float(forKey: "sxr_posY")
             ceilingHeight = d.float(forKey: "sxr_ceilingHeight")
@@ -160,7 +162,6 @@ class StudioXRSettings: ObservableObject {
                 imageScaleX = d.float(forKey: "sxr_imageScaleX")
             }
         } else {
-            // 해당 스튜디오 최초 실행 시 기본값 적용
             panelWidth = Self.defaultPanelWidth
             posY = Self.defaultPosY
             ceilingHeight = Self.defaultCeilingHeight
@@ -182,73 +183,238 @@ final class ExternalDisplayManager {
     static let shared = ExternalDisplayManager()
 
     weak var coordinator: ARStudioViewContainer.Coordinator?
-    weak var externalARView: ARSCNView?
-    weak var externalContainerView: UIView?
+    weak var externalVC: ExternalDisplayViewController?
     var onConnectionChanged: ((Bool) -> Void)?
 
-    var isConnected: Bool { externalARView != nil }
+    var isConnected: Bool { externalVC != nil }
 
-    func attach(arView: ARSCNView, container: UIView) {
-        externalARView = arView
-        externalContainerView = container
-        coordinator?.bindExternalDisplay(arView: arView, container: container)
+    func attach(vc: ExternalDisplayViewController) {
+        externalVC = vc
+        coordinator?.bindExternalDisplay(vc: vc)
         onConnectionChanged?(true)
     }
 
     func detach() {
-        externalARView = nil
-        externalContainerView = nil
+        externalVC = nil
         coordinator?.unbindExternalDisplay()
         onConnectionChanged?(false)
     }
 }
 
-// MARK: - 외부 HDMI 전용 16:9 뷰 컨트롤러 (UI·가이드·십자선·여백 없음)
-final class ExternalDisplayViewController: UIViewController {
-    private let containerView = UIView()
-    private let arView = ARSCNView(frame: .zero)
+// MARK: - 외부 HDMI 전용 무손실 16:9 Metal + SceneKit 직출력 뷰 컨트롤러
+final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
+    private let mtkView = MTKView(frame: .zero)
+    private var device: MTLDevice?
+    private var commandQueue: MTLCommandQueue?
+    private var pipelineState: MTLRenderPipelineState?
+    private var textureCache: CVMetalTextureCache?
+
+    private var scnRenderer: SCNRenderer?
+    let extScene = SCNScene()
+    private let extCameraNode = SCNNode()
+
+    weak var arSession: ARSession?
+    var zoomScale: Float = 1.0
+    var rotate180: Bool = false
+
+    private struct CameraUniforms {
+        var zoomScale: Float
+        var rotate180: Float
+    }
+
+    private static let metalShaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+
+    struct VertexOut {
+        float4 position [[position]];
+        float2 texCoord;
+    };
+
+    struct CameraUniforms {
+        float zoomScale;
+        float rotate180;
+    };
+
+    vertex VertexOut cameraVertex(uint vertexID [[vertex_id]],
+                                  constant CameraUniforms &u [[buffer(0)]]) {
+        const float2 positions[4] = {
+            float2(-1.0, -1.0),
+            float2( 1.0, -1.0),
+            float2(-1.0,  1.0),
+            float2( 1.0,  1.0)
+        };
+        const float2 texCoords[4] = {
+            float2(0.0, 1.0),
+            float2(1.0, 1.0),
+            float2(0.0, 0.0),
+            float2(1.0, 0.0)
+        };
+
+        float2 uv = texCoords[vertexID];
+        if (u.rotate180 > 0.5) {
+            uv = float2(1.0 - uv.x, 1.0 - uv.y);
+        }
+        float invZoom = 1.0 / max(u.zoomScale, 1.0);
+        uv = (uv - 0.5) * invZoom + 0.5;
+
+        VertexOut out;
+        out.position = float4(positions[vertexID], 0.0, 1.0);
+        out.texCoord = uv;
+        return out;
+    }
+
+    fragment float4 cameraFragment(VertexOut in [[stage_in]],
+                                   texture2d<float, access::sample> texY [[texture(0)]],
+                                   texture2d<float, access::sample> texCbCr [[texture(1)]]) {
+        constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+        float y = texY.sample(s, in.texCoord).r;
+        float2 cbcr = texCbCr.sample(s, in.texCoord).rg - float2(0.5, 0.5);
+
+        // BT.709 Full-Range YCbCr -> RGB
+        float r = y + 1.5748 * cbcr.y;
+        float g = y - 0.1873 * cbcr.x - 0.4681 * cbcr.y;
+        float b = y + 1.8556 * cbcr.x;
+
+        return float4(clamp(float3(r, g, b), 0.0, 1.0), 1.0);
+    }
+    """
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
 
-        containerView.backgroundColor = .black
-        containerView.clipsToBounds = true
-        containerView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(containerView)
+        guard let dev = MTLCreateSystemDefaultDevice() else { return }
+        device = dev
+        commandQueue = dev.makeCommandQueue()
+        CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &textureCache)
 
-        let fillWidth = containerView.widthAnchor.constraint(equalTo: view.widthAnchor)
-        fillWidth.priority = .defaultHigh
-        let fillHeight = containerView.heightAnchor.constraint(equalTo: view.heightAnchor)
-        fillHeight.priority = .defaultHigh
+        if let library = try? dev.makeLibrary(source: Self.metalShaderSource, options: nil),
+           let vFunc = library.makeFunction(name: "cameraVertex"),
+           let fFunc = library.makeFunction(name: "cameraFragment") {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vFunc
+            desc.fragmentFunction = fFunc
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            desc.depthAttachmentPixelFormat = .depth32Float
+            pipelineState = try? dev.makeRenderPipelineState(descriptor: desc)
+        }
+
+        // 16:9 비율 유지하며 외부 모니터에 빈틈없이 꽉 채움
+        mtkView.device = dev
+        mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.depthStencilPixelFormat = .depth32Float
+        mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        mtkView.preferredFramesPerSecond = 60
+        mtkView.framebufferOnly = true
+        mtkView.delegate = self
+        mtkView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(mtkView)
+
+        let fillW = mtkView.widthAnchor.constraint(equalTo: view.widthAnchor)
+        fillW.priority = .defaultHigh
+        let fillH = mtkView.heightAnchor.constraint(equalTo: view.heightAnchor)
+        fillH.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
-            containerView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            containerView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            containerView.widthAnchor.constraint(equalTo: containerView.heightAnchor, multiplier: 16.0 / 9.0),
-            containerView.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor),
-            containerView.heightAnchor.constraint(lessThanOrEqualTo: view.heightAnchor),
-            fillWidth,
-            fillHeight
+            mtkView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            mtkView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            mtkView.widthAnchor.constraint(equalTo: mtkView.heightAnchor, multiplier: 16.0 / 9.0),
+            mtkView.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor),
+            mtkView.heightAnchor.constraint(lessThanOrEqualTo: view.heightAnchor),
+            fillW,
+            fillH
         ])
 
-        arView.backgroundColor = .black
-        arView.contentMode = .scaleAspectFit
-        arView.automaticallyUpdatesLighting = false
-        arView.autoenablesDefaultLighting = false
-        arView.isPlaying = true
-        arView.scene = SCNScene()
-        arView.translatesAutoresizingMaskIntoConstraints = false
-        containerView.addSubview(arView)
+        // SceneKit 오프스크린 렌더러 (외부 HDMI 전용)
+        let cam = SCNCamera()
+        cam.zNear = 0.05
+        cam.zFar = 100.0
+        extCameraNode.camera = cam
+        extScene.rootNode.addChildNode(extCameraNode)
 
-        NSLayoutConstraint.activate([
-            arView.leadingAnchor.constraint(equalTo: containerView.leadingAnchor),
-            arView.trailingAnchor.constraint(equalTo: containerView.trailingAnchor),
-            arView.topAnchor.constraint(equalTo: containerView.topAnchor),
-            arView.bottomAnchor.constraint(equalTo: containerView.bottomAnchor)
-        ])
+        let renderer = SCNRenderer(device: dev, options: nil)
+        renderer.scene = extScene
+        renderer.pointOfView = extCameraNode
+        renderer.autoenablesDefaultLighting = false
+        scnRenderer = renderer
 
-        ExternalDisplayManager.shared.attach(arView: arView, container: containerView)
+        ExternalDisplayManager.shared.attach(vc: self)
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    func draw(in view: MTKView) {
+        guard let session = arSession,
+              let frame = session.currentFrame,
+              let commandQueue = commandQueue,
+              let pipelineState = pipelineState,
+              let textureCache = textureCache,
+              let drawable = view.currentDrawable,
+              let passDescriptor = view.currentRenderPassDescriptor,
+              let commandBuffer = commandQueue.makeCommandBuffer() else { return }
+
+        let pixelBuffer = frame.capturedImage
+        let yW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
+        let yH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 0)
+        let cbW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 1)
+        let cbH = CVPixelBufferGetHeightOfPlane(pixelBuffer, 1)
+
+        var cvTexY: CVMetalTexture?
+        var cvTexCbCr: CVMetalTexture?
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, textureCache, pixelBuffer, nil, .r8Unorm, yW, yH, 0, &cvTexY)
+        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, textureCache, pixelBuffer, nil, .rg8Unorm, cbW, cbH, 1, &cvTexCbCr)
+
+        guard let texY = cvTexY.flatMap({ CVMetalTextureGetTexture($0) }),
+              let texCbCr = cvTexCbCr.flatMap({ CVMetalTextureGetTexture($0) }) else { return }
+
+        // Pass 1: 원본 16:9 카메라 영상을 픽셀 손실·회전 오류 없이 그대로 출력
+        if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) {
+            encoder.setRenderPipelineState(pipelineState)
+            var uniforms = CameraUniforms(zoomScale: zoomScale, rotate180: rotate180 ? 1.0 : 0.0)
+            encoder.setVertexBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 0)
+            encoder.setFragmentTexture(texY, index: 0)
+            encoder.setFragmentTexture(texCbCr, index: 1)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            encoder.endEncoding()
+        }
+
+        // Pass 2: 3D 가상 천장을 정확한 가로 방향 투영 행렬로 위에 합성
+        if let renderer = scnRenderer {
+            let drawableSize = view.drawableSize
+            let orientation: UIInterfaceOrientation = rotate180 ? .landscapeLeft : .landscapeRight
+
+            var proj = frame.camera.projectionMatrix(
+                for: orientation,
+                viewportSize: drawableSize,
+                zNear: 0.05,
+                zFar: 100.0
+            )
+            // 디지털 줌 배율을 3D 투영 행렬에도 동일하게 반영
+            proj.columns.0.x *= zoomScale
+            proj.columns.1.y *= zoomScale
+
+            let viewMat = frame.camera.viewMatrix(for: orientation)
+            extCameraNode.camera?.projectionTransform = SCNMatrix4(proj)
+            extCameraNode.simdTransform = simd_inverse(viewMat)
+
+            let scnPass = MTLRenderPassDescriptor()
+            scnPass.colorAttachments[0].texture = drawable.texture
+            scnPass.colorAttachments[0].loadAction = .load
+            scnPass.colorAttachments[0].storeAction = .store
+            if let depthTex = view.depthStencilTexture {
+                scnPass.depthAttachment.texture = depthTex
+                scnPass.depthAttachment.loadAction = .clear
+                scnPass.depthAttachment.storeAction = .dontCare
+                scnPass.depthAttachment.clearDepth = 1.0
+            }
+
+            let viewport = CGRect(origin: .zero, size: drawableSize)
+            renderer.render(atTime: CACurrentMediaTime(), viewport: viewport, commandBuffer: commandBuffer, passDescriptor: scnPass)
+        }
+
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
     }
 }
 
@@ -609,7 +775,7 @@ struct ContentView: View {
                                         Circle()
                                             .fill(settings.hdmiConnected ? Color.green : Color.gray)
                                             .frame(width: 8, height: 8)
-                                        Text(settings.hdmiConnected ? "HDMI 출력: 연결됨 (순수 16:9)" : "HDMI 출력: 대기 중")
+                                        Text(settings.hdmiConnected ? "HDMI 출력: 연결됨 (무손실 16:9)" : "HDMI 출력: 대기 중")
                                             .font(.caption.bold())
                                             .foregroundColor(settings.hdmiConnected ? .green : .white.opacity(0.7))
                                         Spacer()
@@ -657,7 +823,7 @@ struct ContentView: View {
                                             .cornerRadius(8)
                                     }
 
-                                    Text("• 301st / 303st 설정은 서로 분리되어 저장됩니다.\n• HDMI 연결 시 UI·REC 버튼·십자선·가이드선·여백이 없는 순수 16:9 영상만 자동 송출됩니다.")
+                                    Text("• 301st / 303st 설정은 서로 분리되어 저장됩니다.\n• HDMI 연결 시 UI·REC 버튼·십자선·가이드선·여백이 없는 무손실 16:9 영상만 자동 송출됩니다.")
                                         .font(.caption2)
                                         .foregroundColor(.white.opacity(0.75))
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -875,7 +1041,7 @@ class ARVideoRecorder {
     }
 }
 
-// MARK: - ARSCNView 래퍼 (16:9 정사이즈 + 외부 HDMI 듀얼 출력 + 정렬 3종 엔진)
+// MARK: - ARSCNView 래퍼 (16:9 정사이즈 + 외부 HDMI 무손실 Metal 직출력 + 정렬 3종 엔진)
 struct ARStudioViewContainer: UIViewRepresentable {
     @ObservedObject var settings: StudioXRSettings
 
@@ -894,7 +1060,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
         let config = ARWorldTrackingConfiguration()
         config.worldAlignment = .gravity
-        config.planeDetection = [.vertical] // 자동 벽 감지 & 두 점 찍기 정확도 향상
+        config.planeDetection = [.vertical]
 
         // 고해상도 16:9 방송 비율 포맷 우선 선택
         if let wide16x9 = ARWorldTrackingConfiguration.supportedVideoFormats
@@ -918,8 +1084,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private var settings: StudioXRSettings
 
         private weak var mainARView: ARSCNView?
-        private weak var extARView: ARSCNView?
-        private weak var extContainerView: UIView?
+        private weak var extVC: ExternalDisplayViewController?
 
         private let anchorNode = SCNNode()
         private let wallNode = SCNNode()
@@ -1020,18 +1185,16 @@ struct ARStudioViewContainer: UIViewRepresentable {
             DispatchQueue.main.async {
                 self.settings.hdmiConnected = alreadyConnected
             }
-            if let extView = ExternalDisplayManager.shared.externalARView,
-               let extContainer = ExternalDisplayManager.shared.externalContainerView {
-                bindExternalDisplay(arView: extView, container: extContainer)
+            if let vc = ExternalDisplayManager.shared.externalVC {
+                bindExternalDisplay(vc: vc)
             }
         }
 
-        func bindExternalDisplay(arView: ARSCNView, container: UIView) {
-            extARView = arView
-            extContainerView = container
+        func bindExternalDisplay(vc: ExternalDisplayViewController) {
+            extVC = vc
 
             extAnchorNode.removeFromParentNode()
-            arView.scene.rootNode.addChildNode(extAnchorNode)
+            vc.extScene.rootNode.addChildNode(extAnchorNode)
 
             syncTexture(to: extWallMaterial, settings: settings)
             syncExternalGeometry()
@@ -1042,23 +1205,15 @@ struct ARStudioViewContainer: UIViewRepresentable {
             extWallNode.position = wallNode.position
             extWallNode.eulerAngles = wallNode.eulerAngles
 
-            if let mainSession = mainARView?.session {
-                arView.session = mainSession
-            }
-            arView.isPlaying = true
-            applyExternalTransform(settings: settings)
+            vc.arSession = mainARView?.session
+            vc.zoomScale = Float(settings.zoomScale)
+            vc.rotate180 = settings.hdmiRotate180
         }
 
         func unbindExternalDisplay() {
             extAnchorNode.removeFromParentNode()
-            extARView = nil
-            extContainerView = nil
-        }
-
-        private func applyExternalTransform(settings s: StudioXRSettings) {
-            let angle: CGFloat = s.hdmiRotate180 ? .pi : 0.0
-            let z = s.zoomScale
-            extARView?.transform = CGAffineTransform(rotationAngle: angle).scaledBy(x: z, y: z)
+            extVC?.arSession = nil
+            extVC = nil
         }
 
         func update(from s: StudioXRSettings, in arView: ARSCNView) {
@@ -1105,7 +1260,9 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             rebuildGeometryIfNeeded(settings: s)
             updateMaterialUniforms(settings: s)
-            applyExternalTransform(settings: s)
+
+            extVC?.zoomScale = Float(s.zoomScale)
+            extVC?.rotate180 = s.hdmiRotate180
         }
 
         private func applyAnchorTransform(position: SIMD3<Float>, yaw: Float, message: String) {
@@ -1189,12 +1346,10 @@ struct ARStudioViewContainer: UIViewRepresentable {
             let hitT = result.worldTransform
             let hitPos = SIMD3<Float>(hitT.columns.3.x, camPos.y, hitT.columns.3.z)
 
-            // 수직 평면의 법선 벡터(Y축)를 수평면(XZ)에 투영하고 카메라 방향을 향하도록 정렬
             var nx = hitT.columns.1.x
             var nz = hitT.columns.1.z
             let len = hypot(nx, nz)
             if len < 0.1 {
-                // fallback: 카메라 반대 방향
                 nx = camPos.x - hitPos.x
                 nz = camPos.z - hitPos.z
             }
@@ -1213,22 +1368,18 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private func sampleCenterWorldPoint(in arView: ARSCNView) -> SIMD3<Float>? {
             let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
 
-            // 1순위: 수직 평면 Raycast
             if let q = arView.raycastQuery(from: center, allowing: .existingPlaneGeometry, alignment: .vertical),
                let r = arView.session.raycast(q).first {
                 return SIMD3<Float>(r.worldTransform.columns.3.x, r.worldTransform.columns.3.y, r.worldTransform.columns.3.z)
             }
-            // 2순위: 추정 수직 평면 Raycast
             if let q = arView.raycastQuery(from: center, allowing: .estimatedPlane, alignment: .vertical),
                let r = arView.session.raycast(q).first {
                 return SIMD3<Float>(r.worldTransform.columns.3.x, r.worldTransform.columns.3.y, r.worldTransform.columns.3.z)
             }
-            // 3순위: 임의 평면 Raycast
             if let q = arView.raycastQuery(from: center, allowing: .estimatedPlane, alignment: .any),
                let r = arView.session.raycast(q).first {
                 return SIMD3<Float>(r.worldTransform.columns.3.x, r.worldTransform.columns.3.y, r.worldTransform.columns.3.z)
             }
-            // 4순위: 화면 중앙 광선에 가장 가까운 3D 특징점(Feature Point)
             if let frame = arView.session.currentFrame,
                let points = frame.rawFeaturePoints?.points,
                !points.isEmpty {
@@ -1237,7 +1388,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
                 let camFwd = simd_normalize(SIMD3<Float>(-camT.columns.2.x, -camT.columns.2.y, -camT.columns.2.z))
 
                 var bestPt: SIMD3<Float>? = nil
-                var bestAngle: Float = 0.08 // 약 4.5도 이내
+                var bestAngle: Float = 0.08
                 for pt in points {
                     let v = pt - camPos
                     let d = simd_length(v)
@@ -1299,7 +1450,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
                 let camPos = SIMD3<Float>(camT.columns.3.x, camT.columns.3.y, camT.columns.3.z)
                 let mid = SIMD3<Float>((p1.x + pt.x) * 0.5, camPos.y, (p1.z + pt.z) * 0.5)
 
-                // 두 점(좌→우)을 잇는 직선의 수직 법선 (항상 카메라 방향을 향하도록 자동 보정)
                 var nx = -dz
                 var nz = dx
                 let toCamX = camPos.x - mid.x
@@ -1445,7 +1595,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
         }
 
         private func buildStudio301Path(w: Float) -> (path: [PathPt], mainTotalLen: Float) {
-            // 301st: 좌연장6 + 좌16 - 곡선9 - 정면14 - 곡선9 - 우33 + 우꺾임9
             let leftExtLen: Float = 6.0 * w
             let leftLen: Float = 16.0 * w
             let cornerArcLen: Float = 9.0 * w
@@ -1525,7 +1674,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
         }
 
         private func buildStudio303Path(w: Float) -> (path: [PathPt], mainTotalLen: Float) {
-            // 303st (62칸 실측): 좌연장4 + 좌10 - 곡선5 - 정면13 - 곡선5 - 우25 - 우하단곡선4 + 우하단연장4
             let leftExtLen: Float = 4.0 * w
             let leftLen: Float = 10.0 * w
             let topCornerLen: Float = 5.0 * w
@@ -1541,7 +1689,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             var path: [PathPt] = []
 
-            // 좌측 여유 연장 (검은 틈 방지)
             let leftExtSteps = 4
             for i in 0..<leftExtSteps {
                 let f = Float(i) / Float(leftExtSteps)
@@ -1552,7 +1699,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             var curDist: Float = 0.0
 
-            // 1~10: 좌측 평면 (10칸)
             let leftSteps = 10
             for i in 0..<leftSteps {
                 let f = Float(i) / Float(leftSteps)
@@ -1561,7 +1707,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += leftLen
 
-            // 11~15: 좌상단 곡선 (5칸)
             let cornerSteps = 14
             for i in 0..<cornerSteps {
                 let f = Float(i) / Float(cornerSteps)
@@ -1572,7 +1717,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += topCornerLen
 
-            // 16~28: 정면 평면 (13칸)
             let frontSteps = 13
             for i in 0..<frontSteps {
                 let f = Float(i) / Float(frontSteps)
@@ -1581,7 +1725,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += frontLen
 
-            // 29~33: 우상단 곡선 (5칸)
             for i in 0..<cornerSteps {
                 let f = Float(i) / Float(cornerSteps)
                 let a = -(Float.pi * 0.5) + f * (Float.pi * 0.5)
@@ -1591,7 +1734,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += topCornerLen
 
-            // 34~58: 우측 평면 (25칸)
             let rightSteps = 25
             for i in 0..<rightSteps {
                 let f = Float(i) / Float(rightSteps)
@@ -1600,7 +1742,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += rightLen
 
-            // 59~62: 우하단 곡선 (4칸, 안쪽으로 90도 회전)
             let bottomCornerSteps = 12
             let cx2 = halfFront + R1 - R2
             let cz2 = R1 + rightLen
@@ -1613,7 +1754,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
             curDist += bottomCornerLen
 
-            // 우하단 여유 연장 (4칸)
             let rightExtSteps = 4
             for i in 0...rightExtSteps {
                 let f = Float(i) / Float(rightExtSteps)
@@ -1765,9 +1905,8 @@ struct ARStudioViewContainer: UIViewRepresentable {
             let seed: UInt32 = isSunset ? 98765 : 13579
 
             for y in 0..<height {
-                let v = Float(y) / Float(height - 1) // 0: 천정(위), 1: 지평선(아래)
+                let v = Float(y) / Float(height - 1)
 
-                // 기본 하늘 그라데이션
                 let skyR: Float
                 let skyG: Float
                 let skyB: Float
@@ -1803,13 +1942,11 @@ struct ARStudioViewContainer: UIViewRepresentable {
                     }
                 }
 
-                // 상단(v~0)과 하단 경계(v~1)에서 구름이 자연스럽게 옅어지도록 마스크 적용
                 let bandMask = smoothstep(0.05, 0.28, v) * (1.0 - smoothstep(0.82, 0.99, v))
 
                 for x in 0..<width {
                     let u = Float(x) / Float(width)
 
-                    // 2층 구름 노이즈 + 미세 디테일 왜곡 (원형 자국 전혀 없음)
                     let warp = fbmCloud(u: u + 0.17, v: v * 0.9, baseFreqX: 4, baseFreqY: 2.5, seed: seed &+ 77)
                     let baseNoise = fbmCloud(u: u + (warp - 0.5) * 0.06, v: v + (warp - 0.5) * 0.05, baseFreqX: 6, baseFreqY: 4.0, seed: seed)
                     let wispNoise = fbmCloud(u: u * 1.0, v: v * 1.2 + 0.31, baseFreqX: 12, baseFreqY: 7.0, seed: seed &+ 333)
@@ -1817,7 +1954,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
                     let combined = baseNoise * 0.72 + wispNoise * 0.28
                     let density = smoothstep(0.46, 0.76, combined) * bandMask
 
-                    // 구름 음영(위쪽은 밝고 아래쪽은 살짝 입체감 있게)
                     let shadeNoise = fbmCloud(u: u, v: max(v - 0.02, 0.0), baseFreqX: 6, baseFreqY: 4.0, seed: seed)
                     let lit = smoothstep(0.42, 0.72, shadeNoise)
 
