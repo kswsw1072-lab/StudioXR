@@ -35,7 +35,7 @@ enum BackgroundPreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - XR 설정 모델 (301st/303st 개별 저장 + 정렬 3종 + HDMI 무손실 Metal 직출력 + 자체 녹화)
+// MARK: - XR 설정 모델 (301st/303st 개별 저장 + 정렬 3종 + 색보정 확장 + AE/AWB 고정 + HDMI 무손실 직출력)
 class StudioXRSettings: ObservableObject {
     // 기본값 상수 (301st, 303st 모두 1칸 = 0.50m)
     static let defaultPanelWidth: Float = 0.50
@@ -49,7 +49,10 @@ class StudioXRSettings: ObservableObject {
     static let defaultCropBottom: Float = 0.22
     static let defaultFeather: Float = 0.08
     static let defaultBrightness: Float = 1.0
+    static let defaultContrast: Float = 1.0
+    static let defaultSaturation: Float = 1.0
     static let defaultWarmth: Float = 0.0
+    static let defaultTint: Float = 0.0
     static let defaultZoomScale: CGFloat = 1.0
 
     // 현재 선택된 스튜디오
@@ -63,20 +66,25 @@ class StudioXRSettings: ObservableObject {
     @Published var yawOffset: Float = defaultYawOffset
     @Published var domeCurve: Float = defaultDomeCurve
 
-    // 이미지 정렬(기둥 맞춤) & 경계/색감
+    // 이미지 정렬 & 경계/색감 보정
     @Published var imageOffsetX: Float = defaultImageOffsetX
     @Published var imageScaleX: Float = defaultImageScaleX
     @Published var cropBottom: Float = defaultCropBottom
     @Published var feather: Float = defaultFeather
     @Published var brightness: Float = defaultBrightness
+    @Published var contrast: Float = defaultContrast
+    @Published var saturation: Float = defaultSaturation
     @Published var warmth: Float = defaultWarmth
+    @Published var tint: Float = defaultTint
 
-    // 카메라, 가이드, 클린 피드 및 HDMI 상태
+    // 카메라, 가이드, 클린 피드, AE/AWB 잠금 및 HDMI 상태
     @Published var zoomScale: CGFloat = defaultZoomScale
     @Published var showGuideLine: Bool = true
     @Published var showControls: Bool = true
     @Published var hdmiConnected: Bool = false
     @Published var hdmiRotate180: Bool = false
+    @Published var isCameraLocked: Bool = false
+    @Published var cameraLockTrigger: Int = 0
 
     // 녹화 상태
     @Published var isRecording: Bool = false
@@ -128,9 +136,12 @@ class StudioXRSettings: ObservableObject {
         d.set(cropBottom, forKey: key("cropBottom", for: s))
         d.set(feather, forKey: key("feather", for: s))
         d.set(brightness, forKey: key("brightness", for: s))
+        d.set(contrast, forKey: key("contrast", for: s))
+        d.set(saturation, forKey: key("saturation", for: s))
         d.set(warmth, forKey: key("warmth", for: s))
+        d.set(tint, forKey: key("tint", for: s))
         d.set(domeCurve, forKey: key("domeCurve", for: s))
-        statusMessage = "\(s.rawValue) 치수/정렬 저장 완료"
+        statusMessage = "\(s.rawValue) 치수/색감 저장 완료"
     }
 
     func loadPreset(for studio: StudioType) {
@@ -146,7 +157,10 @@ class StudioXRSettings: ObservableObject {
             cropBottom = d.float(forKey: key("cropBottom", for: studio))
             feather = d.float(forKey: key("feather", for: studio))
             brightness = d.float(forKey: key("brightness", for: studio))
+            contrast = d.object(forKey: key("contrast", for: studio)) != nil ? d.float(forKey: key("contrast", for: studio)) : Self.defaultContrast
+            saturation = d.object(forKey: key("saturation", for: studio)) != nil ? d.float(forKey: key("saturation", for: studio)) : Self.defaultSaturation
             warmth = d.float(forKey: key("warmth", for: studio))
+            tint = d.object(forKey: key("tint", for: studio)) != nil ? d.float(forKey: key("tint", for: studio)) : Self.defaultTint
             domeCurve = d.float(forKey: key("domeCurve", for: studio))
         } else if studio == .studio301 && d.object(forKey: "sxr_panelWidth") != nil {
             panelWidth = d.float(forKey: "sxr_panelWidth")
@@ -155,7 +169,10 @@ class StudioXRSettings: ObservableObject {
             cropBottom = d.float(forKey: "sxr_cropBottom")
             feather = d.float(forKey: "sxr_feather")
             brightness = d.float(forKey: "sxr_brightness")
+            contrast = Self.defaultContrast
+            saturation = Self.defaultSaturation
             warmth = d.float(forKey: "sxr_warmth")
+            tint = Self.defaultTint
             domeCurve = d.float(forKey: "sxr_domeCurve")
             if d.object(forKey: "sxr_imageScaleX") != nil {
                 imageOffsetX = d.float(forKey: "sxr_imageOffsetX")
@@ -170,7 +187,10 @@ class StudioXRSettings: ObservableObject {
             cropBottom = Self.defaultCropBottom
             feather = Self.defaultFeather
             brightness = Self.defaultBrightness
+            contrast = Self.defaultContrast
+            saturation = Self.defaultSaturation
             warmth = Self.defaultWarmth
+            tint = Self.defaultTint
             domeCurve = Self.defaultDomeCurve
         }
         depthOffset = Self.defaultDepthOffset
@@ -326,7 +346,8 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
             fillH
         ])
 
-        // SceneKit 오프스크린 렌더러 (외부 HDMI 전용)
+        // SceneKit 오프스크린 렌더러 (외부 HDMI 전용, 배경 투명 고정)
+        extScene.background.contents = UIColor.clear
         let cam = SCNCamera()
         cam.zNear = 0.05
         cam.zFar = 100.0
@@ -379,7 +400,7 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
             encoder.endEncoding()
         }
 
-        // Pass 2: 3D 가상 천장을 정확한 가로 방향 투영 행렬로 위에 합성
+        // Pass 2: 3D 가상 천장을 정확한 가로 방향 투영 행렬로 위에 합성 (알파 페더링 포함)
         if let renderer = scnRenderer {
             let drawableSize = view.drawableSize
             let orientation: UIInterfaceOrientation = rotate180 ? .landscapeLeft : .landscapeRight
@@ -390,7 +411,6 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
                 zNear: 0.05,
                 zFar: 100.0
             )
-            // 디지털 줌 배율을 3D 투영 행렬에도 동일하게 반영
             proj.columns.0.x *= zoomScale
             proj.columns.1.y *= zoomScale
 
@@ -610,7 +630,7 @@ struct ContentView: View {
             // 3. 컨트롤 오버레이 (Safe Area 자동 적용, HDMI 외부 출력에는 절대 나가지 않음)
             if settings.showControls && settings.twoPointStep == 0 {
                 HStack {
-                    // 왼쪽 상단: 스튜디오 선택, 배경 프리셋, 정렬 3종 세트
+                    // 왼쪽 상단: 스튜디오 선택, 배경 프리셋, 정렬 3종 세트, AE/AWB 고정, 클린 피드
                     VStack(alignment: .leading, spacing: 8) {
                         // 스튜디오 전환 스위치 (301st / 303st)
                         HStack(spacing: 6) {
@@ -707,16 +727,32 @@ struct ContentView: View {
                             }
                         }
 
-                        Button {
-                            withAnimation { settings.showControls = false }
-                        } label: {
-                            Label("클린 피드 (UI·가이드 숨김)", systemImage: "eye.slash")
-                                .font(.caption.bold())
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 7)
-                                .background(Color.red.opacity(0.75))
-                                .foregroundColor(.white)
-                                .cornerRadius(8)
+                        // 노출/화이트밸런스 고정 + 클린 피드
+                        HStack(spacing: 6) {
+                            Button {
+                                settings.cameraLockTrigger += 1
+                            } label: {
+                                Label(settings.isCameraLocked ? "노출/WB 고정됨" : "노출/WB 고정",
+                                      systemImage: settings.isCameraLocked ? "lock.fill" : "lock.open")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(settings.isCameraLocked ? Color.yellow : Color.black.opacity(0.65))
+                                    .foregroundColor(settings.isCameraLocked ? .black : .white)
+                                    .cornerRadius(8)
+                            }
+
+                            Button {
+                                withAnimation { settings.showControls = false }
+                            } label: {
+                                Label("클린 피드", systemImage: "eye.slash")
+                                    .font(.caption.bold())
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 7)
+                                    .background(Color.red.opacity(0.8))
+                                    .foregroundColor(.white)
+                                    .cornerRadius(8)
+                            }
                         }
 
                         if !settings.statusMessage.isEmpty {
@@ -751,7 +787,7 @@ struct ContentView: View {
                         .pickerStyle(.segmented)
 
                         ScrollView {
-                            VStack(spacing: 12) {
+                            VStack(spacing: 11) {
                                 if activeTab == 0 {
                                     SliderRow(title: "1칸 폭 (전체 크기)", value: $settings.panelWidth, defaultValue: StudioXRSettings.defaultPanelWidth, range: 0.25...1.00, format: "%.2fm")
                                     SliderRow(title: "경계 높이(Y)", value: $settings.posY, defaultValue: StudioXRSettings.defaultPosY, range: -1.0...4.5, format: "%.2fm")
@@ -764,8 +800,12 @@ struct ContentView: View {
                                     SliderRow(title: "이미지 가로 폭", value: $settings.imageScaleX, defaultValue: StudioXRSettings.defaultImageScaleX, range: 0.5...2.5, format: "%.2fx")
                                     SliderRow(title: "하단 자르기", value: $settings.cropBottom, defaultValue: StudioXRSettings.defaultCropBottom, range: 0.0...0.7, format: "%.0f%%", multiplier: 100)
                                     SliderRow(title: "경계 페더링", value: $settings.feather, defaultValue: StudioXRSettings.defaultFeather, range: 0.0...0.4, format: "%.0f%%", multiplier: 100)
+                                    Divider().background(Color.white.opacity(0.25))
                                     SliderRow(title: "밝기", value: $settings.brightness, defaultValue: StudioXRSettings.defaultBrightness, range: 0.3...2.0, format: "%.2f")
-                                    SliderRow(title: "색온도", value: $settings.warmth, defaultValue: StudioXRSettings.defaultWarmth, range: -1.0...1.0, format: "%.2f")
+                                    SliderRow(title: "대비 (Contrast)", value: $settings.contrast, defaultValue: StudioXRSettings.defaultContrast, range: 0.5...1.8, format: "%.2f")
+                                    SliderRow(title: "채도 (Saturation)", value: $settings.saturation, defaultValue: StudioXRSettings.defaultSaturation, range: 0.0...2.0, format: "%.2f")
+                                    SliderRow(title: "색온도 (파랑↔노랑)", value: $settings.warmth, defaultValue: StudioXRSettings.defaultWarmth, range: -1.0...1.0, format: "%.2f")
+                                    SliderRow(title: "틴트 (초록↔마젠타)", value: $settings.tint, defaultValue: StudioXRSettings.defaultTint, range: -1.0...1.0, format: "%.2f")
                                     Toggle("하단 맞춤 가이드선", isOn: $settings.showGuideLine)
                                         .font(.caption)
                                         .tint(.green)
@@ -814,7 +854,7 @@ struct ContentView: View {
                                     Button {
                                         settings.savePreset()
                                     } label: {
-                                        Label("\(settings.selectedStudio.rawValue) 치수/정렬 저장", systemImage: "square.and.arrow.down.fill")
+                                        Label("\(settings.selectedStudio.rawValue) 치수/색감 저장", systemImage: "square.and.arrow.down.fill")
                                             .font(.caption.bold())
                                             .frame(maxWidth: .infinity)
                                             .padding(.vertical, 8)
@@ -823,7 +863,7 @@ struct ContentView: View {
                                             .cornerRadius(8)
                                     }
 
-                                    Text("• 301st / 303st 설정은 서로 분리되어 저장됩니다.\n• HDMI 연결 시 UI·REC 버튼·십자선·가이드선·여백이 없는 무손실 16:9 영상만 자동 송출됩니다.")
+                                    Text("• 301st / 303st 치수·틴트·색감은 서로 분리되어 저장됩니다.\n• 방송 전 [노출/WB 고정]을 눌러두면 카메라 색이 돌아가지 않습니다.")
                                         .font(.caption2)
                                         .foregroundColor(.white.opacity(0.75))
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1041,7 +1081,7 @@ class ARVideoRecorder {
     }
 }
 
-// MARK: - ARSCNView 래퍼 (16:9 정사이즈 + 외부 HDMI 무손실 Metal 직출력 + 정렬 3종 엔진)
+// MARK: - ARSCNView 래퍼 (16:9 정사이즈 + 외부 HDMI 무손실 Metal 직출력 + 정렬 3종 + AE/AWB 고정)
 struct ARStudioViewContainer: UIViewRepresentable {
     @ObservedObject var settings: StudioXRSettings
 
@@ -1079,7 +1119,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
         context.coordinator.update(from: settings, in: uiView)
     }
 
-    // MARK: - 301st / 303st 3D 메쉬 & 정렬 & 프랙탈 하늘 엔진
+    // MARK: - 301st / 303st 3D 메쉬 & 정렬 & 색보정 & 프랙탈 하늘 엔진
     class Coordinator {
         private var settings: StudioXRSettings
 
@@ -1118,16 +1158,21 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private var lastTwoPointCancelTrigger: Int = 0
         private var lastResetAnchorTrigger: Int = 0
         private var lastRecordToggleTrigger: Int = 0
+        private var lastCameraLockTrigger: Int = 0
         private var lastPreset: BackgroundPreset? = nil
         private var lastImageId: ObjectIdentifier? = nil
         private var lastGeomKey: String = ""
         private var presetImageCache: [BackgroundPreset: UIImage] = [:]
 
+        // 프리멀티플라이드 알파 + 틴트/대비/채도 포함 프래그먼트 셰이더 (iPhone & HDMI 완전 일치)
         private static let fragmentShader = """
         uniform float uCropBottom;
         uniform float uFeather;
         uniform float uBrightness;
+        uniform float uContrast;
+        uniform float uSaturation;
         uniform float uWarmth;
+        uniform float uTint;
 
         #pragma body
         float maxV = max(1.0 - uCropBottom, 0.01);
@@ -1136,10 +1181,24 @@ struct ARStudioViewContainer: UIViewRepresentable {
         if (uFeather > 0.001) {
             alphaFade = smoothstep(0.0, uFeather, bottomDist);
         }
-        vec3 col = _output.color.rgb * uBrightness;
+
+        vec3 col = _output.color.rgb;
+        col *= uBrightness;
+        col = (col - 0.5) * uContrast + 0.5;
+        float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+        col = mix(vec3(luma), col, uSaturation);
+
+        // 색온도 (파랑 <-> 노랑)
         col.r *= (1.0 + uWarmth * 0.25);
         col.b *= (1.0 - uWarmth * 0.25);
-        _output.color = vec4(clamp(col, 0.0, 1.0), _output.color.a * alphaFade);
+
+        // 틴트 (초록 <-> 마젠타: LED 월 핑크/마젠타 보정)
+        col.g *= (1.0 - uTint * 0.28);
+        col.r *= (1.0 + uTint * 0.14);
+        col.b *= (1.0 + uTint * 0.14);
+
+        float finalAlpha = clamp(_output.color.a * alphaFade, 0.0, 1.0);
+        _output.color = vec4(clamp(col, 0.0, 1.0) * finalAlpha, finalAlpha);
         """
 
         init(settings: StudioXRSettings) {
@@ -1150,6 +1209,8 @@ struct ARStudioViewContainer: UIViewRepresentable {
             mat.lightingModel = .constant
             mat.isDoubleSided = true
             mat.blendMode = .alpha
+            mat.transparencyMode = .aOne
+            mat.transparency = 0.999 // SCNRenderer(HDMI)에서도 알파 블렌딩 파이프라인을 강제 활성화
             mat.writesToDepthBuffer = false
             mat.diffuse.wrapS = .clamp
             mat.diffuse.wrapT = .clamp
@@ -1247,6 +1308,11 @@ struct ARStudioViewContainer: UIViewRepresentable {
                 toggleRecording(in: arView)
             }
 
+            if s.cameraLockTrigger != lastCameraLockTrigger {
+                lastCameraLockTrigger = s.cameraLockTrigger
+                toggleCameraExposureAndWhiteBalanceLock()
+            }
+
             applyTextureIfNeeded(settings: s)
 
             wallNode.position = SCNVector3(0, s.posY, s.depthOffset)
@@ -1263,6 +1329,48 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             extVC?.zoomScale = Float(s.zoomScale)
             extVC?.rotate180 = s.hdmiRotate180
+        }
+
+        // MARK: - 카메라 노출(AE) & 화이트밸런스(AWB) 잠금/해제
+        private func toggleCameraExposureAndWhiteBalanceLock() {
+            guard let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera else {
+                DispatchQueue.main.async {
+                    self.settings.statusMessage = "카메라 제어를 지원하지 않는 기기입니다."
+                }
+                return
+            }
+
+            let targetLock = !settings.isCameraLocked
+            do {
+                try device.lockForConfiguration()
+                if targetLock {
+                    if device.isExposureModeSupported(.locked) {
+                        device.exposureMode = .locked
+                    }
+                    if device.isWhiteBalanceModeSupported(.locked) {
+                        device.whiteBalanceMode = .locked
+                    }
+                } else {
+                    if device.isExposureModeSupported(.continuousAutoExposure) {
+                        device.exposureMode = .continuousAutoExposure
+                    }
+                    if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
+                        device.whiteBalanceMode = .continuousAutoWhiteBalance
+                    }
+                }
+                device.unlockForConfiguration()
+
+                DispatchQueue.main.async {
+                    self.settings.isCameraLocked = targetLock
+                    self.settings.statusMessage = targetLock
+                        ? "카메라 노출·화이트밸런스 고정됨 (색 돌아감 방지)"
+                        : "카메라 노출·화이트밸런스 자동 복귀됨"
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.settings.statusMessage = "카메라 잠금 설정 실패"
+                }
+            }
         }
 
         private func applyAnchorTransform(position: SIMD3<Float>, yaw: Float, message: String) {
@@ -1574,7 +1682,10 @@ struct ARStudioViewContainer: UIViewRepresentable {
                 m.setValue(NSNumber(value: s.cropBottom), forKey: "uCropBottom")
                 m.setValue(NSNumber(value: s.feather), forKey: "uFeather")
                 m.setValue(NSNumber(value: s.brightness), forKey: "uBrightness")
+                m.setValue(NSNumber(value: s.contrast), forKey: "uContrast")
+                m.setValue(NSNumber(value: s.saturation), forKey: "uSaturation")
                 m.setValue(NSNumber(value: s.warmth), forKey: "uWarmth")
+                m.setValue(NSNumber(value: s.tint), forKey: "uTint")
             }
         }
 
