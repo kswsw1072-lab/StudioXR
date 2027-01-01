@@ -35,7 +35,7 @@ enum BackgroundPreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - XR 설정 모델 (301st/303st 개별 저장 + X/Y/Z 미세이동 + 색보정 + AE/AWB/AF 고정 + HDMI sRGB 직출력)
+// MARK: - XR 설정 모델 (301st/303st 개별 저장 + X/Y/Z 미세이동 + 색보정 + 트래킹 스무딩 + HDMI Metal 직접 알파 합성)
 class StudioXRSettings: ObservableObject {
     // 기본값 상수 (301st, 303st 모두 1칸 = 0.50m)
     static let defaultPanelWidth: Float = 0.50
@@ -55,6 +55,7 @@ class StudioXRSettings: ObservableObject {
     static let defaultWarmth: Float = 0.0
     static let defaultTint: Float = 0.0
     static let defaultZoomScale: CGFloat = 1.0
+    static let defaultTrackingSmoothing: Float = 0.50
 
     // 현재 선택된 스튜디오
     @Published var selectedStudio: StudioType = .studio301
@@ -79,8 +80,9 @@ class StudioXRSettings: ObservableObject {
     @Published var warmth: Float = defaultWarmth
     @Published var tint: Float = defaultTint
 
-    // 카메라, 가이드, 클린 피드, AE/AWB/AF 잠금 및 HDMI 상태
+    // 카메라, 트래킹 스무딩, 가이드, 클린 피드, AE/AWB/AF 잠금 및 HDMI 상태
     @Published var zoomScale: CGFloat = defaultZoomScale
+    @Published var trackingSmoothing: Float = defaultTrackingSmoothing
     @Published var showGuideLine: Bool = true
     @Published var showControls: Bool = true
     @Published var hdmiConnected: Bool = false
@@ -143,6 +145,7 @@ class StudioXRSettings: ObservableObject {
         d.set(warmth, forKey: key("warmth", for: s))
         d.set(tint, forKey: key("tint", for: s))
         d.set(domeCurve, forKey: key("domeCurve", for: s))
+        d.set(trackingSmoothing, forKey: key("trackingSmoothing", for: s))
         statusMessage = "\(s.rawValue) 치수/색감 저장 완료"
     }
 
@@ -164,6 +167,7 @@ class StudioXRSettings: ObservableObject {
             warmth = d.float(forKey: key("warmth", for: studio))
             tint = d.object(forKey: key("tint", for: studio)) != nil ? d.float(forKey: key("tint", for: studio)) : Self.defaultTint
             domeCurve = d.float(forKey: key("domeCurve", for: studio))
+            trackingSmoothing = d.object(forKey: key("trackingSmoothing", for: studio)) != nil ? d.float(forKey: key("trackingSmoothing", for: studio)) : Self.defaultTrackingSmoothing
         } else if studio == .studio301 && d.object(forKey: "sxr_panelWidth") != nil {
             panelWidth = d.float(forKey: "sxr_panelWidth")
             posY = d.float(forKey: "sxr_posY")
@@ -176,6 +180,7 @@ class StudioXRSettings: ObservableObject {
             warmth = d.float(forKey: "sxr_warmth")
             tint = Self.defaultTint
             domeCurve = d.float(forKey: "sxr_domeCurve")
+            trackingSmoothing = Self.defaultTrackingSmoothing
             if d.object(forKey: "sxr_imageScaleX") != nil {
                 imageOffsetX = d.float(forKey: "sxr_imageOffsetX")
                 imageScaleX = d.float(forKey: "sxr_imageScaleX")
@@ -194,6 +199,7 @@ class StudioXRSettings: ObservableObject {
             warmth = Self.defaultWarmth
             tint = Self.defaultTint
             domeCurve = Self.defaultDomeCurve
+            trackingSmoothing = Self.defaultTrackingSmoothing
         }
         horizontalOffset = Self.defaultHorizontalOffset
         depthOffset = Self.defaultDepthOffset
@@ -224,13 +230,17 @@ final class ExternalDisplayManager {
     }
 }
 
-// MARK: - 외부 HDMI 전용 무손실 16:9 sRGB Metal + SceneKit 직출력 뷰 컨트롤러
+// MARK: - 외부 HDMI 전용 무손실 16:9 sRGB Metal 오프스크린 직접 알파 합성 뷰 컨트롤러
 final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
     private let mtkView = MTKView(frame: .zero)
     private var device: MTLDevice?
     private var commandQueue: MTLCommandQueue?
     private var pipelineState: MTLRenderPipelineState?
     private var textureCache: CVMetalTextureCache?
+
+    // 3D 천장 전용 오프스크린 텍스처 (SceneKit 블렌딩 버그 완전 우회)
+    private var overlayColorTex: MTLTexture?
+    private var overlayDepthTex: MTLTexture?
 
     private var scnRenderer: SCNRenderer?
     let extScene = SCNScene()
@@ -251,7 +261,8 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
 
     struct VertexOut {
         float4 position [[position]];
-        float2 texCoord;
+        float2 camUV;
+        float2 screenUV;
     };
 
     struct CameraUniforms {
@@ -259,8 +270,8 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
         float rotate180;
     };
 
-    vertex VertexOut cameraVertex(uint vertexID [[vertex_id]],
-                                  constant CameraUniforms &u [[buffer(0)]]) {
+    vertex VertexOut compositeVertex(uint vertexID [[vertex_id]],
+                                     constant CameraUniforms &u [[buffer(0)]]) {
         const float2 positions[4] = {
             float2(-1.0, -1.0),
             float2( 1.0, -1.0),
@@ -274,7 +285,8 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
             float2(1.0, 0.0)
         };
 
-        float2 uv = texCoords[vertexID];
+        float2 rawUV = texCoords[vertexID];
+        float2 uv = rawUV;
         if (u.rotate180 > 0.5) {
             uv = float2(1.0 - uv.x, 1.0 - uv.y);
         }
@@ -283,29 +295,34 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
 
         VertexOut out;
         out.position = float4(positions[vertexID], 0.0, 1.0);
-        out.texCoord = uv;
+        out.camUV = uv;
+        out.screenUV = rawUV;
         return out;
     }
 
-    // sRGB -> Linear 변환 (bgra8Unorm_srgb 타겟이 출력 시 자동으로 sRGB 재인코딩하여 아이폰과 밝기 100% 일치)
     float3 srgbToLinear(float3 c) {
         return pow(clamp(c, 0.0, 1.0), float3(2.2));
     }
 
-    fragment float4 cameraFragment(VertexOut in [[stage_in]],
-                                   texture2d<float, access::sample> texY [[texture(0)]],
-                                   texture2d<float, access::sample> texCbCr [[texture(1)]]) {
+    fragment float4 compositeFragment(VertexOut in [[stage_in]],
+                                      texture2d<float, access::sample> texY [[texture(0)]],
+                                      texture2d<float, access::sample> texCbCr [[texture(1)]],
+                                      texture2d<float, access::sample> texOverlay [[texture(2)]]) {
         constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-        float y = texY.sample(s, in.texCoord).r;
-        float2 cbcr = texCbCr.sample(s, in.texCoord).rg - float2(0.5, 0.5);
 
-        // BT.709 Full-Range YCbCr -> sRGB
+        float y = texY.sample(s, in.camUV).r;
+        float2 cbcr = texCbCr.sample(s, in.camUV).rg - float2(0.5, 0.5);
+
+        // BT.709 Full-Range YCbCr -> sRGB -> Linear
         float r = y + 1.5748 * cbcr.y;
         float g = y - 0.1873 * cbcr.x - 0.4681 * cbcr.y;
         float b = y + 1.8556 * cbcr.x;
+        float3 camLinear = srgbToLinear(float3(r, g, b));
 
-        float3 linearRGB = srgbToLinear(float3(r, g, b));
-        return float4(linearRGB, 1.0);
+        // 3D 가상 천장 오프스크린 텍스처와 직접 알파 합성 (검은 띠 없이 100% 페더링)
+        float4 ov = texOverlay.sample(s, in.screenUV);
+        float3 finalLinear = mix(camLinear, ov.rgb, clamp(ov.a, 0.0, 1.0));
+        return float4(finalLinear, 1.0);
     }
     """
 
@@ -319,20 +336,18 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &textureCache)
 
         if let library = try? dev.makeLibrary(source: Self.metalShaderSource, options: nil),
-           let vFunc = library.makeFunction(name: "cameraVertex"),
-           let fFunc = library.makeFunction(name: "cameraFragment") {
+           let vFunc = library.makeFunction(name: "compositeVertex"),
+           let fFunc = library.makeFunction(name: "compositeFragment") {
             let desc = MTLRenderPipelineDescriptor()
             desc.vertexFunction = vFunc
             desc.fragmentFunction = fFunc
             desc.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
-            desc.depthAttachmentPixelFormat = .depth32Float
             pipelineState = try? dev.makeRenderPipelineState(descriptor: desc)
         }
 
         // 16:9 비율 유지 + sRGB 픽셀 포맷으로 아이폰 ARSCNView와 밝기/색감 완전 일치
         mtkView.device = dev
         mtkView.colorPixelFormat = .bgra8Unorm_srgb
-        mtkView.depthStencilPixelFormat = .depth32Float
         mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         mtkView.preferredFramesPerSecond = 60
         mtkView.framebufferOnly = true
@@ -355,7 +370,7 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
             fillH
         ])
 
-        // SceneKit 오프스크린 렌더러 (외부 HDMI 전용, 배경 투명 고정)
+        // SceneKit 오프스크린 렌더러 (투명 배경 고정)
         extScene.background.contents = UIColor.clear
         let cam = SCNCamera()
         cam.zNear = 0.05
@@ -372,7 +387,36 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
         ExternalDisplayManager.shared.attach(vc: self)
     }
 
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+    private func ensureOverlayTextures(size: CGSize) {
+        let w = Int(size.width)
+        let h = Int(size.height)
+        guard w > 0, h > 0, let dev = device else { return }
+        if overlayColorTex?.width == w && overlayColorTex?.height == h { return }
+
+        let colorDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm_srgb,
+            width: w,
+            height: h,
+            mipmapped: false
+        )
+        colorDesc.usage = [.renderTarget, .shaderRead]
+        colorDesc.storageMode = .private
+        overlayColorTex = dev.makeTexture(descriptor: colorDesc)
+
+        let depthDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .depth32Float,
+            width: w,
+            height: h,
+            mipmapped: false
+        )
+        depthDesc.usage = .renderTarget
+        depthDesc.storageMode = .private
+        overlayDepthTex = dev.makeTexture(descriptor: depthDesc)
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        ensureOverlayTextures(size: size)
+    }
 
     func draw(in view: MTKView) {
         guard let session = arSession,
@@ -380,9 +424,14 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
               let commandQueue = commandQueue,
               let pipelineState = pipelineState,
               let textureCache = textureCache,
+              let renderer = scnRenderer,
               let drawable = view.currentDrawable,
               let passDescriptor = view.currentRenderPassDescriptor,
               let commandBuffer = commandQueue.makeCommandBuffer() else { return }
+
+        let drawableSize = view.drawableSize
+        ensureOverlayTextures(size: drawableSize)
+        guard let ovColor = overlayColorTex, let ovDepth = overlayDepthTex else { return }
 
         let pixelBuffer = frame.capturedImage
         let yW = CVPixelBufferGetWidthOfPlane(pixelBuffer, 0)
@@ -398,48 +447,44 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
         guard let texY = cvTexY.flatMap({ CVMetalTextureGetTexture($0) }),
               let texCbCr = cvTexCbCr.flatMap({ CVMetalTextureGetTexture($0) }) else { return }
 
-        // Pass 1: 원본 16:9 카메라 영상 (Linear 변환 후 sRGB 버퍼에 출력)
+        // Pass 1: 3D 가상 천장만 투명 배경 오프스크린 텍스처(ovColor)에 순수 RGB + Alpha로 렌더링
+        let orientation: UIInterfaceOrientation = rotate180 ? .landscapeLeft : .landscapeRight
+        var proj = frame.camera.projectionMatrix(
+            for: orientation,
+            viewportSize: drawableSize,
+            zNear: 0.05,
+            zFar: 100.0
+        )
+        proj.columns.0.x *= zoomScale
+        proj.columns.1.y *= zoomScale
+
+        let viewMat = frame.camera.viewMatrix(for: orientation)
+        extCameraNode.camera?.projectionTransform = SCNMatrix4(proj)
+        extCameraNode.simdTransform = simd_inverse(viewMat)
+
+        let scnPass = MTLRenderPassDescriptor()
+        scnPass.colorAttachments[0].texture = ovColor
+        scnPass.colorAttachments[0].loadAction = .clear
+        scnPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        scnPass.colorAttachments[0].storeAction = .store
+        scnPass.depthAttachment.texture = ovDepth
+        scnPass.depthAttachment.loadAction = .clear
+        scnPass.depthAttachment.clearDepth = 1.0
+        scnPass.depthAttachment.storeAction = .dontCare
+
+        let viewport = CGRect(origin: .zero, size: drawableSize)
+        renderer.render(atTime: CACurrentMediaTime(), viewport: viewport, commandBuffer: commandBuffer, passDescriptor: scnPass)
+
+        // Pass 2: 원본 16:9 카메라 영상 + 오프스크린 3D 천장을 Metal 셰이더에서 직접 알파 합성
         if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) {
             encoder.setRenderPipelineState(pipelineState)
             var uniforms = CameraUniforms(zoomScale: zoomScale, rotate180: rotate180 ? 1.0 : 0.0)
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<CameraUniforms>.stride, index: 0)
             encoder.setFragmentTexture(texY, index: 0)
             encoder.setFragmentTexture(texCbCr, index: 1)
+            encoder.setFragmentTexture(ovColor, index: 2)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             encoder.endEncoding()
-        }
-
-        // Pass 2: 3D 가상 천장을 동일한 sRGB 색공간 및 스트레이트 알파 블렌딩으로 합성
-        if let renderer = scnRenderer {
-            let drawableSize = view.drawableSize
-            let orientation: UIInterfaceOrientation = rotate180 ? .landscapeLeft : .landscapeRight
-
-            var proj = frame.camera.projectionMatrix(
-                for: orientation,
-                viewportSize: drawableSize,
-                zNear: 0.05,
-                zFar: 100.0
-            )
-            proj.columns.0.x *= zoomScale
-            proj.columns.1.y *= zoomScale
-
-            let viewMat = frame.camera.viewMatrix(for: orientation)
-            extCameraNode.camera?.projectionTransform = SCNMatrix4(proj)
-            extCameraNode.simdTransform = simd_inverse(viewMat)
-
-            let scnPass = MTLRenderPassDescriptor()
-            scnPass.colorAttachments[0].texture = drawable.texture
-            scnPass.colorAttachments[0].loadAction = .load
-            scnPass.colorAttachments[0].storeAction = .store
-            if let depthTex = view.depthStencilTexture {
-                scnPass.depthAttachment.texture = depthTex
-                scnPass.depthAttachment.loadAction = .clear
-                scnPass.depthAttachment.storeAction = .dontCare
-                scnPass.depthAttachment.clearDepth = 1.0
-            }
-
-            let viewport = CGRect(origin: .zero, size: drawableSize)
-            renderer.render(atTime: CACurrentMediaTime(), viewport: viewport, commandBuffer: commandBuffer, passDescriptor: scnPass)
         }
 
         commandBuffer.present(drawable)
@@ -853,6 +898,15 @@ struct ContentView: View {
                                         format: "%.2fx"
                                     )
 
+                                    SliderRow(
+                                        title: "트래킹 튐 방지 (스무딩)",
+                                        value: $settings.trackingSmoothing,
+                                        defaultValue: StudioXRSettings.defaultTrackingSmoothing,
+                                        range: 0.0...1.0,
+                                        format: "%.0f%%",
+                                        multiplier: 100
+                                    )
+
                                     Button {
                                         settings.savePreset()
                                     } label: {
@@ -865,7 +919,7 @@ struct ContentView: View {
                                             .cornerRadius(8)
                                     }
 
-                                    Text("• 노란색 수치를 터치하면 키보드로 직접 값을 입력할 수 있습니다.\n• 방송 전 [노출/WB/AF 고정]을 눌러두면 색과 초점이 고정되어 튐이 줄어듭니다.")
+                                    Text("• 노란색 수치를 터치하면 키보드로 직접 값을 입력할 수 있습니다.\n• 트래킹 튐 방지를 올리면 ARKit 좌표 점프가 부드럽게 억제됩니다.")
                                         .font(.caption2)
                                         .foregroundColor(.white.opacity(0.75))
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1113,7 +1167,7 @@ class ARVideoRecorder {
     }
 }
 
-// MARK: - ARSCNView 래퍼 (16:9 정사이즈 + 외부 HDMI sRGB 직출력 + 정렬 3종 + AE/AWB/AF 고정)
+// MARK: - ARSCNView 래퍼 (16:9 정사이즈 + HDMI Metal 직접 알파 합성 + 트래킹 스무딩 + 정렬 3종)
 struct ARStudioViewContainer: UIViewRepresentable {
     @ObservedObject var settings: StudioXRSettings
 
@@ -1126,6 +1180,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
         arView.automaticallyUpdatesLighting = false
         arView.autoenablesDefaultLighting = false
         arView.contentMode = .scaleAspectFit
+        arView.delegate = context.coordinator
 
         let scene = SCNScene()
         arView.scene = scene
@@ -1141,8 +1196,8 @@ struct ARStudioViewContainer: UIViewRepresentable {
         context.coordinator.update(from: settings, in: uiView)
     }
 
-    // MARK: - 301st / 303st 3D 메쉬 & 정렬 & 색보정 & 프랙탈 하늘 엔진
-    class Coordinator {
+    // MARK: - 301st / 303st 3D 메쉬 & 정렬 & 색보정 & 실시간 트래킹 스무딩 엔진
+    class Coordinator: NSObject, ARSCNViewDelegate {
         private var settings: StudioXRSettings
 
         private weak var mainARView: ARSCNView?
@@ -1157,6 +1212,17 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private let extAnchorNode = SCNNode()
         private let extWallNode = SCNNode()
         private let extWallMaterial = SCNMaterial()
+
+        // 트래킹 튐 방지(스무딩) 기준 앵커 및 필터 상태
+        private var baseAnchorTransform: simd_float4x4 = {
+            var m = matrix_identity_float4x4
+            m.columns.3 = SIMD4<Float>(0, 0, -6.0, 1.0)
+            return m
+        }()
+        private var currentSmoothing: Float = StudioXRSettings.defaultTrackingSmoothing
+        private var hasSmoothedPose: Bool = false
+        private var smoothedPos: SIMD3<Float> = .zero
+        private var smoothedQuat: simd_quatf = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
 
         // 두 점 찍기 임시 포인트 & 마커 (아이폰 화면 전용)
         private var twoPointFirst: SIMD3<Float>? = nil
@@ -1186,7 +1252,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private var lastGeomKey: String = ""
         private var presetImageCache: [BackgroundPreset: UIImage] = [:]
 
-        // 표준 스트레이트 알파 + 틴트/대비/채도 포함 프래그먼트 셰이더 (블랙 띠 제거, iPhone & HDMI 완전 일치)
+        // 표준 스트레이트 알파 + 틴트/대비/채도 포함 프래그먼트 셰이더
         private static let fragmentShader = """
         uniform float uCropBottom;
         uniform float uFeather;
@@ -1225,6 +1291,57 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
         init(settings: StudioXRSettings) {
             self.settings = settings
+            self.currentSmoothing = settings.trackingSmoothing
+            super.init()
+        }
+
+        // MARK: - 매 프레임 트래킹 튐 방지 필터 (iPhone & HDMI 동시 적용)
+        func renderer(_ renderer: SCNSceneRenderer, updateAtTime time: TimeInterval) {
+            guard let frame = mainARView?.session.currentFrame else { return }
+            let s = currentSmoothing
+
+            if s <= 0.001 {
+                hasSmoothedPose = false
+                anchorNode.simdTransform = baseAnchorTransform
+                extAnchorNode.simdTransform = baseAnchorTransform
+                return
+            }
+
+            let rawCam = frame.camera.transform
+            let rawPos = SIMD3<Float>(rawCam.columns.3.x, rawCam.columns.3.y, rawCam.columns.3.z)
+            let rawQuat = simd_quatf(rawCam)
+
+            if !hasSmoothedPose {
+                smoothedPos = rawPos
+                smoothedQuat = rawQuat
+                hasSmoothedPose = true
+            } else {
+                // ARKit VIO 순간 점프(스파이크) 감지 시 이동 속도를 더 부드럽게 억제
+                let posDelta = simd_length(rawPos - smoothedPos)
+                if posDelta > 1.5 {
+                    // 세션 리셋 등 아주 큰 이동은 즉시 추종
+                    smoothedPos = rawPos
+                    smoothedQuat = rawQuat
+                } else {
+                    var posAlpha = max(0.05, 1.0 - s * 0.88)
+                    if posDelta > 0.025 {
+                        // 1프레임 내 2.5cm 이상 튀는 VIO 점프를 강하게 눌러줌
+                        posAlpha *= 0.45
+                    }
+                    // 회전(자이로)은 팬 반응성을 유지하면서 미세 흔들림만 정돈
+                    let rotAlpha = max(0.30, 1.0 - s * 0.60)
+
+                    smoothedPos = simd_mix(smoothedPos, rawPos, SIMD3<Float>(repeating: posAlpha))
+                    smoothedQuat = simd_slerp(smoothedQuat, rawQuat, rotAlpha)
+                }
+            }
+
+            var smoothCam = simd_matrix4x4(smoothedQuat)
+            smoothCam.columns.3 = SIMD4<Float>(smoothedPos.x, smoothedPos.y, smoothedPos.z, 1.0)
+
+            let compensatedAnchor = rawCam * simd_inverse(smoothCam) * baseAnchorTransform
+            anchorNode.simdTransform = compensatedAnchor
+            extAnchorNode.simdTransform = compensatedAnchor
         }
 
         func makeARConfig(detectVerticalPlane: Bool) -> ARWorldTrackingConfiguration {
@@ -1247,13 +1364,26 @@ struct ARStudioViewContainer: UIViewRepresentable {
             arView.session.run(config) // 트래킹 리셋 없이 평면 감지만 ON/OFF
         }
 
-        private func configureWallMaterial(_ mat: SCNMaterial) {
+        private func configureMainWallMaterial(_ mat: SCNMaterial) {
             mat.lightingModel = .constant
             mat.isDoubleSided = true
             mat.blendMode = .alpha
             mat.transparencyMode = .aOne
-            mat.transparency = 0.999 // SCNRenderer(HDMI)에서도 알파 블렌딩 파이프라인을 강제 활성화
+            mat.transparency = 0.999
             mat.writesToDepthBuffer = false
+            mat.diffuse.wrapS = .clamp
+            mat.diffuse.wrapT = .clamp
+            mat.shaderModifiers = [.fragment: Self.fragmentShader]
+        }
+
+        private func configureExternalWallMaterial(_ mat: SCNMaterial) {
+            // 오프스크린 텍스처에 순수 RGB + Alpha를 그대로 기록 (.replace) -> Metal 셰이더에서 직접 mix
+            mat.lightingModel = .constant
+            mat.isDoubleSided = true
+            mat.blendMode = .replace
+            mat.transparencyMode = .aOne
+            mat.transparency = 1.0
+            mat.writesToDepthBuffer = true
             mat.diffuse.wrapS = .clamp
             mat.diffuse.wrapT = .clamp
             mat.shaderModifiers = [.fragment: Self.fragmentShader]
@@ -1262,16 +1392,15 @@ struct ARStudioViewContainer: UIViewRepresentable {
         func setupScene(in arView: ARSCNView) {
             mainARView = arView
 
-            configureWallMaterial(wallMaterial)
-            configureWallMaterial(extWallMaterial)
+            configureMainWallMaterial(wallMaterial)
+            configureExternalWallMaterial(extWallMaterial)
 
-            anchorNode.position = SCNVector3(0, 0, -6.0)
+            anchorNode.simdTransform = baseAnchorTransform
             anchorNode.addChildNode(wallNode)
             anchorNode.addChildNode(guideNode)
             arView.scene.rootNode.addChildNode(anchorNode)
 
-            extAnchorNode.position = anchorNode.position
-            extAnchorNode.eulerAngles = anchorNode.eulerAngles
+            extAnchorNode.simdTransform = baseAnchorTransform
             extAnchorNode.addChildNode(extWallNode)
 
             applyTextureIfNeeded(settings: settings)
@@ -1303,8 +1432,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
             syncExternalGeometry()
             updateMaterialUniforms(settings: settings)
 
-            extAnchorNode.position = anchorNode.position
-            extAnchorNode.eulerAngles = anchorNode.eulerAngles
+            extAnchorNode.simdTransform = anchorNode.simdTransform
             extWallNode.position = wallNode.position
             extWallNode.eulerAngles = wallNode.eulerAngles
 
@@ -1320,6 +1448,8 @@ struct ARStudioViewContainer: UIViewRepresentable {
         }
 
         func update(from s: StudioXRSettings, in arView: ARSCNView) {
+            currentSmoothing = s.trackingSmoothing
+
             if s.snapFrontTrigger != lastSnapTrigger {
                 lastSnapTrigger = s.snapFrontTrigger
                 startAveragedSnapToFrontWall(in: arView)
@@ -1424,12 +1554,15 @@ struct ARStudioViewContainer: UIViewRepresentable {
         }
 
         private func applyAnchorTransform(position: SIMD3<Float>, yaw: Float, message: String, lockPlanesIn arView: ARSCNView? = nil) {
-            anchorNode.position = SCNVector3(position.x, position.y, position.z)
-            anchorNode.eulerAngles = SCNVector3(0, yaw, 0)
-            extAnchorNode.position = anchorNode.position
-            extAnchorNode.eulerAngles = anchorNode.eulerAngles
+            let rot = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+            var mat = simd_matrix4x4(rot)
+            mat.columns.3 = SIMD4<Float>(position.x, position.y, position.z, 1.0)
 
-            // 정렬 완료 후 촬영 중 불필요한 평면 재계산(좌표 튐 원인) 자동 해제
+            baseAnchorTransform = mat
+            hasSmoothedPose = false
+            anchorNode.simdTransform = mat
+            extAnchorNode.simdTransform = mat
+
             if let view = arView {
                 setPlaneDetection(enabled: false, in: view)
             }
