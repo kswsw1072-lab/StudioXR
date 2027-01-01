@@ -35,12 +35,13 @@ enum BackgroundPreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - XR 설정 모델 (301st/303st 개별 저장 + 정렬 3종 + 색보정 확장 + AE/AWB 고정 + HDMI 무손실 직출력)
+// MARK: - XR 설정 모델 (301st/303st 개별 저장 + X/Y/Z 미세이동 + 색보정 + AE/AWB 고정 + HDMI 무손실 직출력)
 class StudioXRSettings: ObservableObject {
     // 기본값 상수 (301st, 303st 모두 1칸 = 0.50m)
     static let defaultPanelWidth: Float = 0.50
     static let defaultPosY: Float = 1.50
     static let defaultCeilingHeight: Float = 6.5
+    static let defaultHorizontalOffset: Float = 0.0
     static let defaultDepthOffset: Float = 0.0
     static let defaultYawOffset: Float = 0.0
     static let defaultDomeCurve: Float = 0.0
@@ -62,6 +63,7 @@ class StudioXRSettings: ObservableObject {
     @Published var panelWidth: Float = defaultPanelWidth
     @Published var posY: Float = defaultPosY
     @Published var ceilingHeight: Float = defaultCeilingHeight
+    @Published var horizontalOffset: Float = defaultHorizontalOffset
     @Published var depthOffset: Float = defaultDepthOffset
     @Published var yawOffset: Float = defaultYawOffset
     @Published var domeCurve: Float = defaultDomeCurve
@@ -193,6 +195,7 @@ class StudioXRSettings: ObservableObject {
             tint = Self.defaultTint
             domeCurve = Self.defaultDomeCurve
         }
+        horizontalOffset = Self.defaultHorizontalOffset
         depthOffset = Self.defaultDepthOffset
         yawOffset = Self.defaultYawOffset
     }
@@ -765,7 +768,7 @@ struct ContentView: View {
                         }
 
                         Spacer()
-                        Text("화면 더블탭: UI 숨기기/보이기")
+                        Text("화면 더블탭: UI 숨기기/보이기 · 숫자 탭: 키보드 입력")
                             .font(.caption2)
                             .foregroundColor(.white.opacity(0.7))
                             .padding(6)
@@ -792,7 +795,8 @@ struct ContentView: View {
                                     SliderRow(title: "1칸 폭 (전체 크기)", value: $settings.panelWidth, defaultValue: StudioXRSettings.defaultPanelWidth, range: 0.25...1.00, format: "%.2fm")
                                     SliderRow(title: "경계 높이(Y)", value: $settings.posY, defaultValue: StudioXRSettings.defaultPosY, range: -1.0...4.5, format: "%.2fm")
                                     SliderRow(title: "확장 천장 높이", value: $settings.ceilingHeight, defaultValue: StudioXRSettings.defaultCeilingHeight, range: 2.0...12.0, format: "%.1fm")
-                                    SliderRow(title: "앞뒤 미세 이동", value: $settings.depthOffset, defaultValue: StudioXRSettings.defaultDepthOffset, range: -2.0...2.0, format: "%.2fm")
+                                    SliderRow(title: "좌우 미세 이동(X)", value: $settings.horizontalOffset, defaultValue: StudioXRSettings.defaultHorizontalOffset, range: -3.0...3.0, format: "%.2fm")
+                                    SliderRow(title: "앞뒤 미세 이동(Z)", value: $settings.depthOffset, defaultValue: StudioXRSettings.defaultDepthOffset, range: -2.0...2.0, format: "%.2fm")
                                     SliderRow(title: "좌우 미세 회전", value: $settings.yawOffset, defaultValue: StudioXRSettings.defaultYawOffset, range: -30...30, format: "%.1f°")
                                     SliderRow(title: "상단 돔 굽힘", value: $settings.domeCurve, defaultValue: StudioXRSettings.defaultDomeCurve, range: 0.0...0.6, format: "%.2f")
                                 } else if activeTab == 1 {
@@ -832,28 +836,16 @@ struct ContentView: View {
                                         .font(.caption)
                                         .tint(.cyan)
 
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        HStack(spacing: 6) {
-                                            Text("디지털 줌 (16:9 정사이즈)")
-                                                .font(.caption)
-                                            Spacer()
-                                            Text(String(format: "%.2fx", settings.zoomScale))
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundColor(.yellow)
-                                            Button {
-                                                settings.zoomScale = StudioXRSettings.defaultZoomScale
-                                            } label: {
-                                                Image(systemName: "arrow.counterclockwise")
-                                                    .font(.system(size: 11, weight: .bold))
-                                                    .foregroundColor(abs(settings.zoomScale - StudioXRSettings.defaultZoomScale) > 0.001 ? .white : .white.opacity(0.3))
-                                                    .padding(4)
-                                                    .background(Color.black.opacity(0.35))
-                                                    .cornerRadius(4)
-                                            }
-                                        }
-                                        Slider(value: $settings.zoomScale, in: 1.0...2.0)
-                                            .tint(.cyan)
-                                    }
+                                    SliderRow(
+                                        title: "디지털 줌 (16:9 정사이즈)",
+                                        value: Binding(
+                                            get: { Float(settings.zoomScale) },
+                                            set: { settings.zoomScale = CGFloat($0) }
+                                        ),
+                                        defaultValue: Float(StudioXRSettings.defaultZoomScale),
+                                        range: 1.0...2.0,
+                                        format: "%.2fx"
+                                    )
 
                                     Button {
                                         settings.savePreset()
@@ -867,7 +859,7 @@ struct ContentView: View {
                                             .cornerRadius(8)
                                     }
 
-                                    Text("• 301st / 303st 치수·틴트·색감은 서로 분리되어 저장됩니다.\n• 방송 전 [노출/WB 고정]을 눌러두면 카메라 색이 돌아가지 않습니다.")
+                                    Text("• 노란색 수치를 터치하면 키보드로 직접 값을 입력할 수 있습니다.\n• 301st / 303st 치수·틴트·색감은 서로 분리되어 저장됩니다.")
                                         .font(.caption2)
                                         .foregroundColor(.white.opacity(0.75))
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -908,14 +900,44 @@ struct SliderRow: View {
     let format: String
     var multiplier: Float = 1.0
 
+    @State private var isEditingNumber = false
+    @State private var inputText = ""
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
                 Text(title).font(.caption)
                 Spacer()
-                Text(String(format: format, value * multiplier))
-                    .font(.caption.monospacedDigit())
-                    .foregroundColor(.yellow)
+                Button {
+                    let displayVal = value * multiplier
+                    inputText = String(format: multiplier > 1 ? "%.0f" : "%.2f", displayVal)
+                    isEditingNumber = true
+                } label: {
+                    Text(String(format: format, value * multiplier))
+                        .font(.caption.monospacedDigit().bold())
+                        .foregroundColor(.yellow)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.45))
+                        .cornerRadius(4)
+                }
+                .alert("\(title) 수치 입력", isPresented: $isEditingNumber) {
+                    TextField("숫자 입력", text: $inputText)
+                        .keyboardType(.numbersAndPunctuation)
+                    Button("적용") {
+                        let cleaned = inputText
+                            .replacingOccurrences(of: ",", with: ".")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let parsed = Float(cleaned) {
+                            let rawVal = parsed / multiplier
+                            value = min(max(rawVal, range.lowerBound), range.upperBound)
+                        }
+                    }
+                    Button("취소", role: .cancel) {}
+                } message: {
+                    Text(String(format: "입력 범위: \(format) ~ \(format)", range.lowerBound * multiplier, range.upperBound * multiplier))
+                }
+
                 Button {
                     value = defaultValue
                 } label: {
@@ -1319,7 +1341,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             applyTextureIfNeeded(settings: s)
 
-            wallNode.position = SCNVector3(0, s.posY, s.depthOffset)
+            wallNode.position = SCNVector3(s.horizontalOffset, s.posY, s.depthOffset)
             wallNode.eulerAngles.y = s.yawOffset * .pi / 180.0
             extWallNode.position = wallNode.position
             extWallNode.eulerAngles = wallNode.eulerAngles
@@ -1384,6 +1406,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
             extAnchorNode.eulerAngles = anchorNode.eulerAngles
 
             DispatchQueue.main.async {
+                self.settings.horizontalOffset = 0.0
                 self.settings.depthOffset = 0.0
                 self.settings.yawOffset = 0.0
                 self.settings.statusMessage = message
