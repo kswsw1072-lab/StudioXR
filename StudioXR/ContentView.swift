@@ -35,10 +35,11 @@ enum BackgroundPreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - XR 설정 모델 (301st/303st 개별 저장 + 정렬 3종 + 색보정 확장 + AE/AWB 고정 + HDMI 무손실 직출력)
+// MARK: - XR 설정 모델 (301st/303st 개별 저장 + 정렬 3종 + X/Y/Z 미세조정 + 색보정 + AE/AWB 고정 + HDMI 무손실 직출력)
 class StudioXRSettings: ObservableObject {
     // 기본값 상수 (301st, 303st 모두 1칸 = 0.50m)
     static let defaultPanelWidth: Float = 0.50
+    static let defaultPosX: Float = 0.0
     static let defaultPosY: Float = 1.50
     static let defaultCeilingHeight: Float = 6.5
     static let defaultDepthOffset: Float = 0.0
@@ -60,6 +61,7 @@ class StudioXRSettings: ObservableObject {
 
     // 스튜디오 치수 및 배치 설정
     @Published var panelWidth: Float = defaultPanelWidth
+    @Published var posX: Float = defaultPosX
     @Published var posY: Float = defaultPosY
     @Published var ceilingHeight: Float = defaultCeilingHeight
     @Published var depthOffset: Float = defaultDepthOffset
@@ -193,6 +195,7 @@ class StudioXRSettings: ObservableObject {
             tint = Self.defaultTint
             domeCurve = Self.defaultDomeCurve
         }
+        posX = Self.defaultPosX
         depthOffset = Self.defaultDepthOffset
         yawOffset = Self.defaultYawOffset
     }
@@ -320,7 +323,6 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
             pipelineState = try? dev.makeRenderPipelineState(descriptor: desc)
         }
 
-        // 16:9 비율 유지하며 외부 모니터에 빈틈없이 꽉 채움
         mtkView.device = dev
         mtkView.colorPixelFormat = .bgra8Unorm
         mtkView.depthStencilPixelFormat = .depth32Float
@@ -346,7 +348,6 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
             fillH
         ])
 
-        // SceneKit 오프스크린 렌더러 (외부 HDMI 전용, 배경 투명 고정)
         extScene.background.contents = UIColor.clear
         let cam = SCNCamera()
         cam.zNear = 0.05
@@ -389,7 +390,6 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
         guard let texY = cvTexY.flatMap({ CVMetalTextureGetTexture($0) }),
               let texCbCr = cvTexCbCr.flatMap({ CVMetalTextureGetTexture($0) }) else { return }
 
-        // Pass 1: 원본 16:9 카메라 영상을 픽셀 손실·회전 오류 없이 그대로 출력
         if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) {
             encoder.setRenderPipelineState(pipelineState)
             var uniforms = CameraUniforms(zoomScale: zoomScale, rotate180: rotate180 ? 1.0 : 0.0)
@@ -400,7 +400,6 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
             encoder.endEncoding()
         }
 
-        // Pass 2: 3D 가상 천장을 정확한 가로 방향 투영 행렬로 위에 합성 (알파 페더링 포함)
         if let renderer = scnRenderer {
             let drawableSize = view.drawableSize
             let orientation: UIInterfaceOrientation = rotate180 ? .landscapeLeft : .landscapeRight
@@ -463,6 +462,8 @@ struct ContentView: View {
     @StateObject private var settings = StudioXRSettings()
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     @State private var activeTab: Int = 0
+    @State private var showingZoomInput: Bool = false
+    @State private var zoomInputText: String = ""
 
     private func formatTime(_ sec: Int) -> String {
         String(format: "%02d:%02d", sec / 60, sec % 60)
@@ -765,11 +766,11 @@ struct ContentView: View {
                         }
 
                         Spacer()
-                        Text("화면 더블탭: UI 숨기기/보이기")
+                        Text("화면 더블탭: UI 숨기기/보이기 · 숫자 탭: 직접 입력")
                             .font(.caption2)
-                            .foregroundColor(.white.opacity(0.7))
+                            .foregroundColor(.white.opacity(0.75))
                             .padding(6)
-                            .background(Color.black.opacity(0.4))
+                            .background(Color.black.opacity(0.45))
                             .cornerRadius(6)
                     }
                     .padding(.leading, 16)
@@ -790,9 +791,10 @@ struct ContentView: View {
                             VStack(spacing: 11) {
                                 if activeTab == 0 {
                                     SliderRow(title: "1칸 폭 (전체 크기)", value: $settings.panelWidth, defaultValue: StudioXRSettings.defaultPanelWidth, range: 0.25...1.00, format: "%.2fm")
+                                    SliderRow(title: "좌우 미세 이동(X)", value: $settings.posX, defaultValue: StudioXRSettings.defaultPosX, range: -2.0...2.0, format: "%.2fm")
                                     SliderRow(title: "경계 높이(Y)", value: $settings.posY, defaultValue: StudioXRSettings.defaultPosY, range: -1.0...4.5, format: "%.2fm")
                                     SliderRow(title: "확장 천장 높이", value: $settings.ceilingHeight, defaultValue: StudioXRSettings.defaultCeilingHeight, range: 2.0...12.0, format: "%.1fm")
-                                    SliderRow(title: "앞뒤 미세 이동", value: $settings.depthOffset, defaultValue: StudioXRSettings.defaultDepthOffset, range: -2.0...2.0, format: "%.2fm")
+                                    SliderRow(title: "앞뒤 미세 이동(Z)", value: $settings.depthOffset, defaultValue: StudioXRSettings.defaultDepthOffset, range: -2.0...2.0, format: "%.2fm")
                                     SliderRow(title: "좌우 미세 회전", value: $settings.yawOffset, defaultValue: StudioXRSettings.defaultYawOffset, range: -30...30, format: "%.1f°")
                                     SliderRow(title: "상단 돔 굽힘", value: $settings.domeCurve, defaultValue: StudioXRSettings.defaultDomeCurve, range: 0.0...0.6, format: "%.2f")
                                 } else if activeTab == 1 {
@@ -833,9 +835,18 @@ struct ContentView: View {
                                             Text("디지털 줌 (16:9 정사이즈)")
                                                 .font(.caption)
                                             Spacer()
-                                            Text(String(format: "%.2fx", settings.zoomScale))
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundColor(.yellow)
+                                            Button {
+                                                zoomInputText = String(format: "%.2f", settings.zoomScale)
+                                                showingZoomInput = true
+                                            } label: {
+                                                Text(String(format: "%.2fx", settings.zoomScale))
+                                                    .font(.caption.monospacedDigit())
+                                                    .foregroundColor(.yellow)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.black.opacity(0.45))
+                                                    .cornerRadius(4)
+                                            }
                                             Button {
                                                 settings.zoomScale = StudioXRSettings.defaultZoomScale
                                             } label: {
@@ -850,6 +861,18 @@ struct ContentView: View {
                                         Slider(value: $settings.zoomScale, in: 1.0...2.0)
                                             .tint(.cyan)
                                     }
+                                    .alert("디지털 줌 직접 입력", isPresented: $showingZoomInput) {
+                                        TextField("1.00 ~ 2.00", text: $zoomInputText)
+                                            .keyboardType(.numbersAndPunctuation)
+                                        Button("취소", role: .cancel) {}
+                                        Button("적용") {
+                                            if let parsed = Double(zoomInputText.replacingOccurrences(of: ",", with: ".")) {
+                                                settings.zoomScale = min(max(CGFloat(parsed), 1.0), 2.0)
+                                            }
+                                        }
+                                    } message: {
+                                        Text("허용 범위: 1.00 ~ 2.00")
+                                    }
 
                                     Button {
                                         settings.savePreset()
@@ -863,7 +886,7 @@ struct ContentView: View {
                                             .cornerRadius(8)
                                     }
 
-                                    Text("• 301st / 303st 치수·틴트·색감은 서로 분리되어 저장됩니다.\n• 방송 전 [노출/WB 고정]을 눌러두면 카메라 색이 돌아가지 않습니다.")
+                                    Text("• 노란색 숫자를 터치하면 정확한 수치를 직접 입력할 수 있습니다.\n• 방송 전 [노출/WB 고정]을 눌러두면 카메라 색이 돌아가지 않습니다.")
                                         .font(.caption2)
                                         .foregroundColor(.white.opacity(0.75))
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -896,6 +919,7 @@ struct ContentView: View {
     }
 }
 
+// MARK: - 수치 직접 입력 지원 슬라이더 행
 struct SliderRow: View {
     let title: String
     @Binding var value: Float
@@ -904,14 +928,37 @@ struct SliderRow: View {
     let format: String
     var multiplier: Float = 1.0
 
+    @State private var showingInput: Bool = false
+    @State private var inputText: String = ""
+
+    private var rangeHint: String {
+        let minVal = range.lowerBound * multiplier
+        let maxVal = range.upperBound * multiplier
+        return String(format: "허용 범위: \(format) ~ \(format)", minVal, maxVal)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
                 Text(title).font(.caption)
                 Spacer()
-                Text(String(format: format, value * multiplier))
-                    .font(.caption.monospacedDigit())
-                    .foregroundColor(.yellow)
+                Button {
+                    let displayVal = value * multiplier
+                    if multiplier >= 100 {
+                        inputText = String(format: "%.0f", displayVal)
+                    } else {
+                        inputText = String(format: "%.2f", displayVal)
+                    }
+                    showingInput = true
+                } label: {
+                    Text(String(format: format, value * multiplier))
+                        .font(.caption.monospacedDigit())
+                        .foregroundColor(.yellow)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.black.opacity(0.45))
+                        .cornerRadius(4)
+                }
                 Button {
                     value = defaultValue
                 } label: {
@@ -925,6 +972,22 @@ struct SliderRow: View {
             }
             Slider(value: $value, in: range)
                 .tint(.cyan)
+        }
+        .alert("\(title) 직접 입력", isPresented: $showingInput) {
+            TextField("수치 입력", text: $inputText)
+                .keyboardType(.numbersAndPunctuation)
+            Button("취소", role: .cancel) {}
+            Button("적용") {
+                let cleaned = inputText
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: ",", with: ".")
+                if let parsed = Float(cleaned) {
+                    let raw = parsed / multiplier
+                    value = min(max(raw, range.lowerBound), range.upperBound)
+                }
+            }
+        } message: {
+            Text(rangeHint)
         }
     }
 }
@@ -1102,7 +1165,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
         config.worldAlignment = .gravity
         config.planeDetection = [.vertical]
 
-        // 고해상도 16:9 방송 비율 포맷 우선 선택
         if let wide16x9 = ARWorldTrackingConfiguration.supportedVideoFormats
             .filter({ abs(($0.imageResolution.width / $0.imageResolution.height) - (16.0 / 9.0)) < 0.05 })
             .sorted(by: { $0.imageResolution.width > $1.imageResolution.width })
@@ -1131,16 +1193,13 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private let guideNode = SCNNode()
         private let wallMaterial = SCNMaterial()
 
-        // 외부 HDMI 전용 노드 및 머티리얼 (guideNode·마커 완전 제외)
         private let extAnchorNode = SCNNode()
         private let extWallNode = SCNNode()
         private let extWallMaterial = SCNMaterial()
 
-        // 두 점 찍기 임시 포인트 & 마커 (아이폰 화면 전용)
         private var twoPointFirst: SIMD3<Float>? = nil
         private var markerNode1: SCNNode? = nil
 
-        // 1초 맞춤(0.3초 평균화) 샘플링용
         private var snapSamplesPos: [SIMD3<Float>] = []
         private var snapSamplesSin: [Float] = []
         private var snapSamplesCos: [Float] = []
@@ -1164,7 +1223,6 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private var lastGeomKey: String = ""
         private var presetImageCache: [BackgroundPreset: UIImage] = [:]
 
-        // 프리멀티플라이드 알파 + 틴트/대비/채도 포함 프래그먼트 셰이더 (iPhone & HDMI 완전 일치)
         private static let fragmentShader = """
         uniform float uCropBottom;
         uniform float uFeather;
@@ -1188,11 +1246,9 @@ struct ARStudioViewContainer: UIViewRepresentable {
         float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
         col = mix(vec3(luma), col, uSaturation);
 
-        // 색온도 (파랑 <-> 노랑)
         col.r *= (1.0 + uWarmth * 0.25);
         col.b *= (1.0 - uWarmth * 0.25);
 
-        // 틴트 (초록 <-> 마젠타: LED 월 핑크/마젠타 보정)
         col.g *= (1.0 - uTint * 0.28);
         col.r *= (1.0 + uTint * 0.14);
         col.b *= (1.0 + uTint * 0.14);
@@ -1210,7 +1266,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
             mat.isDoubleSided = true
             mat.blendMode = .alpha
             mat.transparencyMode = .aOne
-            mat.transparency = 0.999 // SCNRenderer(HDMI)에서도 알파 블렌딩 파이프라인을 강제 활성화
+            mat.transparency = 0.999
             mat.writesToDepthBuffer = false
             mat.diffuse.wrapS = .clamp
             mat.diffuse.wrapT = .clamp
@@ -1315,7 +1371,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             applyTextureIfNeeded(settings: s)
 
-            wallNode.position = SCNVector3(0, s.posY, s.depthOffset)
+            wallNode.position = SCNVector3(s.posX, s.posY, s.depthOffset)
             wallNode.eulerAngles.y = s.yawOffset * .pi / 180.0
             extWallNode.position = wallNode.position
             extWallNode.eulerAngles = wallNode.eulerAngles
@@ -1380,6 +1436,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
             extAnchorNode.eulerAngles = anchorNode.eulerAngles
 
             DispatchQueue.main.async {
+                self.settings.posX = 0.0
                 self.settings.depthOffset = 0.0
                 self.settings.yawOffset = 0.0
                 self.settings.statusMessage = message
@@ -2000,184 +2057,4 @@ struct ARStudioViewContainer: UIViewRepresentable {
             return total / norm
         }
 
-        private func makeFractalSkyImage(isSunset: Bool) -> UIImage {
-            let width = 768
-            let height = 384
-            var pixels = [UInt8](repeating: 255, count: width * height * 4)
-
-            func lerp(_ a: Float, _ b: Float, _ t: Float) -> Float {
-                a + (b - a) * min(max(t, 0.0), 1.0)
-            }
-            func smoothstep(_ e0: Float, _ e1: Float, _ x: Float) -> Float {
-                let t = min(max((x - e0) / (e1 - e0), 0.0), 1.0)
-                return t * t * (3.0 - 2.0 * t)
-            }
-
-            let seed: UInt32 = isSunset ? 98765 : 13579
-
-            for y in 0..<height {
-                let v = Float(y) / Float(height - 1)
-
-                let skyR: Float
-                let skyG: Float
-                let skyB: Float
-
-                if isSunset {
-                    if v < 0.45 {
-                        let t = v / 0.45
-                        skyR = lerp(0.16, 0.48, t)
-                        skyG = lerp(0.20, 0.34, t)
-                        skyB = lerp(0.42, 0.52, t)
-                    } else if v < 0.78 {
-                        let t = (v - 0.45) / 0.33
-                        skyR = lerp(0.48, 0.92, t)
-                        skyG = lerp(0.34, 0.52, t)
-                        skyB = lerp(0.52, 0.38, t)
-                    } else {
-                        let t = (v - 0.78) / 0.22
-                        skyR = lerp(0.92, 0.99, t)
-                        skyG = lerp(0.52, 0.76, t)
-                        skyB = lerp(0.38, 0.50, t)
-                    }
-                } else {
-                    if v < 0.55 {
-                        let t = v / 0.55
-                        skyR = lerp(0.18, 0.42, t)
-                        skyG = lerp(0.46, 0.68, t)
-                        skyB = lerp(0.84, 0.94, t)
-                    } else {
-                        let t = (v - 0.55) / 0.45
-                        skyR = lerp(0.42, 0.76, t)
-                        skyG = lerp(0.68, 0.87, t)
-                        skyB = lerp(0.94, 0.98, t)
-                    }
-                }
-
-                let bandMask = smoothstep(0.05, 0.28, v) * (1.0 - smoothstep(0.82, 0.99, v))
-
-                for x in 0..<width {
-                    let u = Float(x) / Float(width)
-
-                    let warp = fbmCloud(u: u + 0.17, v: v * 0.9, baseFreqX: 4, baseFreqY: 2.5, seed: seed &+ 77)
-                    let baseNoise = fbmCloud(u: u + (warp - 0.5) * 0.06, v: v + (warp - 0.5) * 0.05, baseFreqX: 6, baseFreqY: 4.0, seed: seed)
-                    let wispNoise = fbmCloud(u: u * 1.0, v: v * 1.2 + 0.31, baseFreqX: 12, baseFreqY: 7.0, seed: seed &+ 333)
-
-                    let combined = baseNoise * 0.72 + wispNoise * 0.28
-                    let density = smoothstep(0.46, 0.76, combined) * bandMask
-
-                    let shadeNoise = fbmCloud(u: u, v: max(v - 0.02, 0.0), baseFreqX: 6, baseFreqY: 4.0, seed: seed)
-                    let lit = smoothstep(0.42, 0.72, shadeNoise)
-
-                    let cloudR: Float
-                    let cloudG: Float
-                    let cloudB: Float
-                    if isSunset {
-                        cloudR = lerp(0.55, 1.00, lit)
-                        cloudG = lerp(0.36, 0.82, lit)
-                        cloudB = lerp(0.44, 0.66, lit)
-                    } else {
-                        cloudR = lerp(0.84, 1.00, lit)
-                        cloudG = lerp(0.89, 1.00, lit)
-                        cloudB = lerp(0.95, 1.00, lit)
-                    }
-
-                    let outR = lerp(skyR, cloudR, density * 0.88)
-                    let outG = lerp(skyG, cloudG, density * 0.88)
-                    let outB = lerp(skyB, cloudB, density * 0.88)
-
-                    let idx = (y * width + x) * 4
-                    pixels[idx]     = UInt8(min(max(outR * 255.0, 0), 255))
-                    pixels[idx + 1] = UInt8(min(max(outG * 255.0, 0), 255))
-                    pixels[idx + 2] = UInt8(min(max(outB * 255.0, 0), 255))
-                    pixels[idx + 3] = 255
-                }
-            }
-
-            let colorSpace = CGColorSpaceCreateDeviceRGB()
-            let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-            guard let provider = CGDataProvider(data: Data(pixels) as CFData),
-                  let cgImage = CGImage(
-                    width: width,
-                    height: height,
-                    bitsPerComponent: 8,
-                    bitsPerPixel: 32,
-                    bytesPerRow: width * 4,
-                    space: colorSpace,
-                    bitmapInfo: bitmapInfo,
-                    provider: provider,
-                    decode: nil,
-                    shouldInterpolate: true,
-                    intent: .defaultIntent
-                  ) else {
-                return UIImage()
-            }
-            return UIImage(cgImage: cgImage)
-        }
-
-        private func makePresetImage(_ preset: BackgroundPreset) -> UIImage {
-            if let cached = presetImageCache[preset] { return cached }
-
-            let img: UIImage
-            switch preset {
-            case .cloudySky, .custom:
-                img = makeFractalSkyImage(isSunset: false)
-            case .sunsetSky:
-                img = makeFractalSkyImage(isSunset: true)
-            case .nightSky:
-                let size = CGSize(width: 1024, height: 512)
-                img = UIGraphicsImageRenderer(size: size).image { ctx in
-                    let cg = ctx.cgContext
-                    let space = CGColorSpaceCreateDeviceRGB()
-                    let colors = [
-                        UIColor(red: 0.02, green: 0.03, blue: 0.09, alpha: 1).cgColor,
-                        UIColor(red: 0.05, green: 0.09, blue: 0.20, alpha: 1).cgColor,
-                        UIColor(red: 0.09, green: 0.14, blue: 0.28, alpha: 1).cgColor
-                    ] as CFArray
-                    if let grad = CGGradient(colorsSpace: space, colors: colors, locations: [0.0, 0.6, 1.0]) {
-                        cg.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
-                    }
-                    var seed: UInt64 = 424242
-                    func nextRand() -> CGFloat {
-                        seed = (seed &* 6364136223846793005 &+ 1)
-                        return CGFloat((seed >> 33) & 0xFFFF) / 65535.0
-                    }
-                    for _ in 0..<260 {
-                        let x = nextRand() * size.width
-                        let y = nextRand() * size.height * 0.85
-                        let r = 0.8 + nextRand() * 2.0
-                        let alpha = 0.35 + nextRand() * 0.65
-                        UIColor.white.withAlphaComponent(alpha).setFill()
-                        cg.fillEllipse(in: CGRect(x: x, y: y, width: r, height: r))
-                    }
-                }
-            case .studioCeiling:
-                let size = CGSize(width: 1024, height: 512)
-                img = UIGraphicsImageRenderer(size: size).image { ctx in
-                    let cg = ctx.cgContext
-                    let space = CGColorSpaceCreateDeviceRGB()
-                    let colors = [
-                        UIColor(red: 0.52, green: 0.44, blue: 0.36, alpha: 1).cgColor,
-                        UIColor(red: 0.68, green: 0.58, blue: 0.48, alpha: 1).cgColor,
-                        UIColor(red: 0.78, green: 0.68, blue: 0.56, alpha: 1).cgColor
-                    ] as CFArray
-                    if let grad = CGGradient(colorsSpace: space, colors: colors, locations: [0.0, 0.6, 1.0]) {
-                        cg.drawLinearGradient(grad, start: .zero, end: CGPoint(x: 0, y: size.height), options: [])
-                    }
-                    for lineY in [size.height * 0.32, size.height * 0.72] {
-                        let stripColors = [
-                            UIColor.clear.cgColor,
-                            UIColor(red: 1.0, green: 0.96, blue: 0.85, alpha: 0.85).cgColor,
-                            UIColor.clear.cgColor
-                        ] as CFArray
-                        if let g = CGGradient(colorsSpace: space, colors: stripColors, locations: [0.0, 0.5, 1.0]) {
-                            cg.drawLinearGradient(g, start: CGPoint(x: 0, y: lineY - 14), end: CGPoint(x: 0, y: lineY + 14), options: [])
-                        }
-                    }
-                }
-            }
-
-            presetImageCache[preset] = img
-            return img
-        }
-    }
-}
+        private func makeFractalSkyImage
