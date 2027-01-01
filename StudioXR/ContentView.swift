@@ -35,7 +35,7 @@ enum BackgroundPreset: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - XR 설정 모델 (301st/303st 개별 저장 + X/Y/Z 미세이동 + 색보정 + AE/AWB 고정 + HDMI 무손실 직출력)
+// MARK: - XR 설정 모델 (301st/303st 개별 저장 + X/Y/Z 미세이동 + 색보정 + AE/AWB/AF 고정 + HDMI sRGB 직출력)
 class StudioXRSettings: ObservableObject {
     // 기본값 상수 (301st, 303st 모두 1칸 = 0.50m)
     static let defaultPanelWidth: Float = 0.50
@@ -79,7 +79,7 @@ class StudioXRSettings: ObservableObject {
     @Published var warmth: Float = defaultWarmth
     @Published var tint: Float = defaultTint
 
-    // 카메라, 가이드, 클린 피드, AE/AWB 잠금 및 HDMI 상태
+    // 카메라, 가이드, 클린 피드, AE/AWB/AF 잠금 및 HDMI 상태
     @Published var zoomScale: CGFloat = defaultZoomScale
     @Published var showGuideLine: Bool = true
     @Published var showControls: Bool = true
@@ -224,7 +224,7 @@ final class ExternalDisplayManager {
     }
 }
 
-// MARK: - 외부 HDMI 전용 무손실 16:9 Metal + SceneKit 직출력 뷰 컨트롤러
+// MARK: - 외부 HDMI 전용 무손실 16:9 sRGB Metal + SceneKit 직출력 뷰 컨트롤러
 final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
     private let mtkView = MTKView(frame: .zero)
     private var device: MTLDevice?
@@ -287,6 +287,11 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
         return out;
     }
 
+    // sRGB -> Linear 변환 (bgra8Unorm_srgb 타겟이 출력 시 자동으로 sRGB 재인코딩하여 아이폰과 밝기 100% 일치)
+    float3 srgbToLinear(float3 c) {
+        return pow(clamp(c, 0.0, 1.0), float3(2.2));
+    }
+
     fragment float4 cameraFragment(VertexOut in [[stage_in]],
                                    texture2d<float, access::sample> texY [[texture(0)]],
                                    texture2d<float, access::sample> texCbCr [[texture(1)]]) {
@@ -294,12 +299,13 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
         float y = texY.sample(s, in.texCoord).r;
         float2 cbcr = texCbCr.sample(s, in.texCoord).rg - float2(0.5, 0.5);
 
-        // BT.709 Full-Range YCbCr -> RGB
+        // BT.709 Full-Range YCbCr -> sRGB
         float r = y + 1.5748 * cbcr.y;
         float g = y - 0.1873 * cbcr.x - 0.4681 * cbcr.y;
         float b = y + 1.8556 * cbcr.x;
 
-        return float4(clamp(float3(r, g, b), 0.0, 1.0), 1.0);
+        float3 linearRGB = srgbToLinear(float3(r, g, b));
+        return float4(linearRGB, 1.0);
     }
     """
 
@@ -318,14 +324,14 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
             let desc = MTLRenderPipelineDescriptor()
             desc.vertexFunction = vFunc
             desc.fragmentFunction = fFunc
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm_srgb
             desc.depthAttachmentPixelFormat = .depth32Float
             pipelineState = try? dev.makeRenderPipelineState(descriptor: desc)
         }
 
-        // 16:9 비율 유지하며 외부 모니터에 빈틈없이 꽉 채움
+        // 16:9 비율 유지 + sRGB 픽셀 포맷으로 아이폰 ARSCNView와 밝기/색감 완전 일치
         mtkView.device = dev
-        mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.colorPixelFormat = .bgra8Unorm_srgb
         mtkView.depthStencilPixelFormat = .depth32Float
         mtkView.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
         mtkView.preferredFramesPerSecond = 60
@@ -392,7 +398,7 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
         guard let texY = cvTexY.flatMap({ CVMetalTextureGetTexture($0) }),
               let texCbCr = cvTexCbCr.flatMap({ CVMetalTextureGetTexture($0) }) else { return }
 
-        // Pass 1: 원본 16:9 카메라 영상을 픽셀 손실·회전 오류 없이 그대로 출력
+        // Pass 1: 원본 16:9 카메라 영상 (Linear 변환 후 sRGB 버퍼에 출력)
         if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: passDescriptor) {
             encoder.setRenderPipelineState(pipelineState)
             var uniforms = CameraUniforms(zoomScale: zoomScale, rotate180: rotate180 ? 1.0 : 0.0)
@@ -403,7 +409,7 @@ final class ExternalDisplayViewController: UIViewController, MTKViewDelegate {
             encoder.endEncoding()
         }
 
-        // Pass 2: 3D 가상 천장을 정확한 가로 방향 투영 행렬로 위에 합성 (알파 페더링 포함)
+        // Pass 2: 3D 가상 천장을 동일한 sRGB 색공간 및 스트레이트 알파 블렌딩으로 합성
         if let renderer = scnRenderer {
             let drawableSize = view.drawableSize
             let orientation: UIInterfaceOrientation = rotate180 ? .landscapeLeft : .landscapeRight
@@ -633,7 +639,7 @@ struct ContentView: View {
             // 3. 컨트롤 오버레이 (Safe Area 자동 적용, HDMI 외부 출력에는 절대 나가지 않음)
             if settings.showControls && settings.twoPointStep == 0 {
                 HStack {
-                    // 왼쪽 상단: 스튜디오 선택, 배경 프리셋, 정렬 3종 세트, AE/AWB 고정, 클린 피드
+                    // 왼쪽 상단: 스튜디오 선택, 배경 프리셋, 정렬 3종 세트, AE/AWB/AF 고정, 클린 피드
                     VStack(alignment: .leading, spacing: 8) {
                         // 스튜디오 전환 스위치 (301st / 303st)
                         HStack(spacing: 6) {
@@ -730,12 +736,12 @@ struct ContentView: View {
                             }
                         }
 
-                        // 노출/화이트밸런스 고정 + 클린 피드
+                        // 노출/화이트밸런스/초점 고정 + 클린 피드
                         HStack(spacing: 6) {
                             Button {
                                 settings.cameraLockTrigger += 1
                             } label: {
-                                Label(settings.isCameraLocked ? "노출/WB 고정됨" : "노출/WB 고정",
+                                Label(settings.isCameraLocked ? "노출/WB/AF 고정됨" : "노출/WB/AF 고정",
                                       systemImage: settings.isCameraLocked ? "lock.fill" : "lock.open")
                                     .font(.caption.bold())
                                     .padding(.horizontal, 10)
@@ -823,7 +829,7 @@ struct ContentView: View {
                                         Circle()
                                             .fill(settings.hdmiConnected ? Color.green : Color.gray)
                                             .frame(width: 8, height: 8)
-                                        Text(settings.hdmiConnected ? "HDMI 출력: 연결됨 (무손실 16:9)" : "HDMI 출력: 대기 중")
+                                        Text(settings.hdmiConnected ? "HDMI 출력: 연결됨 (sRGB 16:9)" : "HDMI 출력: 대기 중")
                                             .font(.caption.bold())
                                             .foregroundColor(settings.hdmiConnected ? .green : .white.opacity(0.7))
                                         Spacer()
@@ -859,7 +865,7 @@ struct ContentView: View {
                                             .cornerRadius(8)
                                     }
 
-                                    Text("• 노란색 수치를 터치하면 키보드로 직접 값을 입력할 수 있습니다.\n• 301st / 303st 치수·틴트·색감은 서로 분리되어 저장됩니다.")
+                                    Text("• 노란색 수치를 터치하면 키보드로 직접 값을 입력할 수 있습니다.\n• 방송 전 [노출/WB/AF 고정]을 눌러두면 색과 초점이 고정되어 튐이 줄어듭니다.")
                                         .font(.caption2)
                                         .foregroundColor(.white.opacity(0.75))
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1107,7 +1113,7 @@ class ARVideoRecorder {
     }
 }
 
-// MARK: - ARSCNView 래퍼 (16:9 정사이즈 + 외부 HDMI 무손실 Metal 직출력 + 정렬 3종 + AE/AWB 고정)
+// MARK: - ARSCNView 래퍼 (16:9 정사이즈 + 외부 HDMI sRGB 직출력 + 정렬 3종 + AE/AWB/AF 고정)
 struct ARStudioViewContainer: UIViewRepresentable {
     @ObservedObject var settings: StudioXRSettings
 
@@ -1124,17 +1130,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
         let scene = SCNScene()
         arView.scene = scene
 
-        let config = ARWorldTrackingConfiguration()
-        config.worldAlignment = .gravity
-        config.planeDetection = [.vertical]
-
-        // 고해상도 16:9 방송 비율 포맷 우선 선택
-        if let wide16x9 = ARWorldTrackingConfiguration.supportedVideoFormats
-            .filter({ abs(($0.imageResolution.width / $0.imageResolution.height) - (16.0 / 9.0)) < 0.05 })
-            .sorted(by: { $0.imageResolution.width > $1.imageResolution.width })
-            .first {
-            config.videoFormat = wide16x9
-        }
+        let config = context.coordinator.makeARConfig(detectVerticalPlane: true)
         arView.session.run(config, options: [.resetTracking, .removeExistingAnchors])
 
         context.coordinator.setupScene(in: arView)
@@ -1190,7 +1186,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
         private var lastGeomKey: String = ""
         private var presetImageCache: [BackgroundPreset: UIImage] = [:]
 
-        // 프리멀티플라이드 알파 + 틴트/대비/채도 포함 프래그먼트 셰이더 (iPhone & HDMI 완전 일치)
+        // 표준 스트레이트 알파 + 틴트/대비/채도 포함 프래그먼트 셰이더 (블랙 띠 제거, iPhone & HDMI 완전 일치)
         private static let fragmentShader = """
         uniform float uCropBottom;
         uniform float uFeather;
@@ -1224,11 +1220,31 @@ struct ARStudioViewContainer: UIViewRepresentable {
         col.b *= (1.0 + uTint * 0.14);
 
         float finalAlpha = clamp(_output.color.a * alphaFade, 0.0, 1.0);
-        _output.color = vec4(clamp(col, 0.0, 1.0) * finalAlpha, finalAlpha);
+        _output.color = vec4(clamp(col, 0.0, 1.0), finalAlpha);
         """
 
         init(settings: StudioXRSettings) {
             self.settings = settings
+        }
+
+        func makeARConfig(detectVerticalPlane: Bool) -> ARWorldTrackingConfiguration {
+            let config = ARWorldTrackingConfiguration()
+            config.worldAlignment = .gravity
+            config.planeDetection = detectVerticalPlane ? [.vertical] : []
+            config.isAutoFocusEnabled = false // LED 월 초점 흔들림(튐) 방지
+
+            if let wide16x9 = ARWorldTrackingConfiguration.supportedVideoFormats
+                .filter({ abs(($0.imageResolution.width / $0.imageResolution.height) - (16.0 / 9.0)) < 0.05 })
+                .sorted(by: { $0.imageResolution.width > $1.imageResolution.width })
+                .first {
+                config.videoFormat = wide16x9
+            }
+            return config
+        }
+
+        private func setPlaneDetection(enabled: Bool, in arView: ARSCNView) {
+            let config = makeARConfig(detectVerticalPlane: enabled)
+            arView.session.run(config) // 트래킹 리셋 없이 평면 감지만 ON/OFF
         }
 
         private func configureWallMaterial(_ mat: SCNMaterial) {
@@ -1311,11 +1327,13 @@ struct ARStudioViewContainer: UIViewRepresentable {
 
             if s.wallDetectTrigger != lastWallDetectTrigger {
                 lastWallDetectTrigger = s.wallDetectTrigger
+                setPlaneDetection(enabled: true, in: arView)
                 detectAndSnapVerticalWall(in: arView)
             }
 
             if s.twoPointCaptureTrigger != lastTwoPointCaptureTrigger {
                 lastTwoPointCaptureTrigger = s.twoPointCaptureTrigger
+                setPlaneDetection(enabled: true, in: arView)
                 captureTwoPointStep(in: arView)
             }
 
@@ -1357,7 +1375,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
             extVC?.rotate180 = s.hdmiRotate180
         }
 
-        // MARK: - 카메라 노출(AE) & 화이트밸런스(AWB) 잠금/해제
+        // MARK: - 카메라 노출(AE) & 화이트밸런스(AWB) & 초점(AF) 잠금/해제
         private func toggleCameraExposureAndWhiteBalanceLock() {
             guard let device = ARWorldTrackingConfiguration.configurableCaptureDeviceForPrimaryCamera else {
                 DispatchQueue.main.async {
@@ -1376,6 +1394,9 @@ struct ARStudioViewContainer: UIViewRepresentable {
                     if device.isWhiteBalanceModeSupported(.locked) {
                         device.whiteBalanceMode = .locked
                     }
+                    if device.isFocusModeSupported(.locked) {
+                        device.focusMode = .locked
+                    }
                 } else {
                     if device.isExposureModeSupported(.continuousAutoExposure) {
                         device.exposureMode = .continuousAutoExposure
@@ -1383,14 +1404,17 @@ struct ARStudioViewContainer: UIViewRepresentable {
                     if device.isWhiteBalanceModeSupported(.continuousAutoWhiteBalance) {
                         device.whiteBalanceMode = .continuousAutoWhiteBalance
                     }
+                    if device.isFocusModeSupported(.continuousAutoFocus) {
+                        device.focusMode = .continuousAutoFocus
+                    }
                 }
                 device.unlockForConfiguration()
 
                 DispatchQueue.main.async {
                     self.settings.isCameraLocked = targetLock
                     self.settings.statusMessage = targetLock
-                        ? "카메라 노출·화이트밸런스 고정됨 (색 돌아감 방지)"
-                        : "카메라 노출·화이트밸런스 자동 복귀됨"
+                        ? "노출·화이트밸런스·초점 고정됨 (색·튐 방지)"
+                        : "카메라 노출·화이트밸런스·초점 자동 복귀됨"
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -1399,11 +1423,16 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
         }
 
-        private func applyAnchorTransform(position: SIMD3<Float>, yaw: Float, message: String) {
+        private func applyAnchorTransform(position: SIMD3<Float>, yaw: Float, message: String, lockPlanesIn arView: ARSCNView? = nil) {
             anchorNode.position = SCNVector3(position.x, position.y, position.z)
             anchorNode.eulerAngles = SCNVector3(0, yaw, 0)
             extAnchorNode.position = anchorNode.position
             extAnchorNode.eulerAngles = anchorNode.eulerAngles
+
+            // 정렬 완료 후 촬영 중 불필요한 평면 재계산(좌표 튐 원인) 자동 해제
+            if let view = arView {
+                setPlaneDetection(enabled: false, in: view)
+            }
 
             DispatchQueue.main.async {
                 self.settings.horizontalOffset = 0.0
@@ -1452,7 +1481,8 @@ struct ARStudioViewContainer: UIViewRepresentable {
                     self.applyAnchorTransform(
                         position: avgPos,
                         yaw: avgYaw,
-                        message: "1초 맞춤 완료 (각도 평균 안정화 적용)"
+                        message: "1초 맞춤 완료 (트래킹 안정화 적용)",
+                        lockPlanesIn: arView
                     )
                 }
             }
@@ -1496,7 +1526,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
             }
 
             let yaw = atan2(nx, nz)
-            applyAnchorTransform(position: hitPos, yaw: yaw, message: "자동 벽 감지 정렬 완료!")
+            applyAnchorTransform(position: hitPos, yaw: yaw, message: "자동 벽 감지 정렬 완료!", lockPlanesIn: arView)
         }
 
         // MARK: - 정렬 3: 두 점 찍기 (좌측 → 우측)
@@ -1605,7 +1635,8 @@ struct ARStudioViewContainer: UIViewRepresentable {
                 applyAnchorTransform(
                     position: mid,
                     yaw: yaw,
-                    message: String(format: "두 점 정렬 완료! (두 점 간격 %.1fm)", dist)
+                    message: String(format: "두 점 정렬 완료! (간격 %.1fm · 평면감지 잠금)", dist),
+                    lockPlanesIn: arView
                 )
             }
         }
@@ -1621,6 +1652,7 @@ struct ARStudioViewContainer: UIViewRepresentable {
         }
 
         private func resetAnchor(in arView: ARSCNView) {
+            setPlaneDetection(enabled: true, in: arView)
             guard let frame = arView.session.currentFrame else {
                 applyAnchorTransform(position: SIMD3<Float>(0, 0, -6.0), yaw: 0, message: "정면 위치 기본값으로 초기화됨")
                 return
